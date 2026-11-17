@@ -30,7 +30,10 @@ pub enum OutsideMsg {
     /// A file dropped on the window, the view open: taken in.
     Dropped(PathBuf),
     /// A fetch or a take done: the files made, or why not.
-    Done(Result<Vec<PathBuf>, String>),
+    Fetched(Result<Vec<PathBuf>, String>),
+    /// A dropped file taken in (a fetch may still be running: apart from
+    /// it, audit 2026-11-17).
+    Taken(Result<Vec<PathBuf>, String>),
     /// A screen frame while a fetch runs or the player plays.
     Tick,
     /// A file picked in its column: shown in the player (none: closed).
@@ -146,23 +149,28 @@ impl App {
             m @ (OutsideMsg::Show(_) | OutsideMsg::Got(..) | OutsideMsg::Toggle | OutsideMsg::Scrub(_) | OutsideMsg::ScrubDone) => return self.on_outside_player(m),
             OutsideMsg::Fetch(trip) => return self.start_fetch(trip),
             OutsideMsg::Dropped(file) => return self.take_dropped(file),
-            OutsideMsg::Done(result) => {
+            OutsideMsg::Fetched(result) => {
                 o.running = None;
-                match result {
-                    Ok(files) => {
-                        o.url.clear();
-                        o.from.clear();
-                        o.to.clear();
-                        o.name.clear();
-                        let names: Vec<String> = files.iter().filter_map(|f| f.file_name()).map(|n| n.to_string_lossy().into_owned()).collect();
-                        self.notice = Some(format!("Into the trip: {}. Its licence line is in its folder's LICENSES.md.", names.join(", ")));
-                    }
-                    Err(e) => self.error = Some(e),
+                if result.is_ok() {
+                    (o.url, o.from, o.to, o.name) = Default::default();
                 }
-                self.read_shelves();
+                self.came_in(result);
             }
+            OutsideMsg::Taken(result) => self.came_in(result),
         }
         Task::none()
+    }
+
+    /// Files come in (or why not), said; the columns read again.
+    fn came_in(&mut self, result: Result<Vec<PathBuf>, String>) {
+        match result {
+            Ok(files) => {
+                let names: Vec<String> = files.iter().filter_map(|f| f.file_name()).map(|n| n.to_string_lossy().into_owned()).collect();
+                self.notice = Some(format!("Into the trip: {}. Its licence line is in its folder's LICENSES.md.", names.join(", ")));
+            }
+            Err(e) => self.error = Some(e),
+        }
+        self.read_shelves();
     }
 
     /// The player: a file shown (read off the UI thread; a picture at
@@ -231,7 +239,7 @@ impl App {
         };
         let share = Arc::new(AtomicU64::new(0.0f64.to_bits()));
         self.outside.running = Some(share.clone());
-        Task::perform(blocking(move || fetch::fetch(&trip, &req, |p| share.store(p.to_bits(), Ordering::Relaxed))), |r| Message::Outside(OutsideMsg::Done(r)))
+        Task::perform(blocking(move || fetch::fetch(&trip, &req, |p| share.store(p.to_bits(), Ordering::Relaxed))), |r| Message::Outside(OutsideMsg::Fetched(r)))
     }
 
     /// A file dropped on the open trip's page: into its folder by its
@@ -243,7 +251,7 @@ impl App {
                 let kind = fetch::kind_of(&file, omnix::sound::duration(&file).ok()).ok_or(format!("{}: not a video, sound or picture", file.file_name().unwrap_or_default().to_string_lossy()))?;
                 fetch::take(&trip, &file, kind).map(|f| vec![f])
             }),
-            |r| Message::Outside(OutsideMsg::Done(r)),
+            |r| Message::Outside(OutsideMsg::Taken(r)),
         )
     }
 
