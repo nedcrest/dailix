@@ -18,15 +18,21 @@ pub fn tools_dir() -> Option<PathBuf> {
     omnix::app_dir(omnix::AppDir::Config, omnix::DAILIX).map(|d| d.join("tools"))
 }
 
-/// `deep-filter`: on the PATH, else in Dailix's tools folder.
-pub fn deep_filter() -> Option<PathBuf> {
-    let file = format!("deep-filter{}", std::env::consts::EXE_SUFFIX);
+/// A program Dailix runs that isn't the system's (`deep-filter`,
+/// `yt-dlp`): on the PATH, else in Dailix's tools folder.
+pub fn program(name: &str) -> Option<PathBuf> {
+    let file = format!("{name}{}", std::env::consts::EXE_SUFFIX);
     let on_path = std::env::var_os("PATH").and_then(|p| std::env::split_paths(&p).map(|d| d.join(&file)).find(|f| f.is_file()));
     on_path.or_else(|| tools_dir().map(|d| d.join(&file)).filter(|f| f.is_file()))
 }
 
+/// `deep-filter`: on the PATH, else in Dailix's tools folder.
+pub fn deep_filter() -> Option<PathBuf> {
+    program("deep-filter")
+}
+
 /// Runs `cmd`; its own words when it fails.
-fn run(mut cmd: Command, what: &str) -> Res<()> {
+pub fn run(mut cmd: Command, what: &str) -> Res<()> {
     let out = cmd.stdin(std::process::Stdio::null()).output().map_err(|e| format!("{what}: {e}"))?;
     if out.status.success() {
         return Ok(());

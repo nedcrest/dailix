@@ -9,6 +9,7 @@ mod help;
 mod import;
 mod library;
 mod editor;
+mod fetch;
 mod install;
 mod settings;
 mod tmp;
@@ -63,6 +64,34 @@ enum Command {
         /// The day to put them under instead (YYYY-MM-DD).
         #[arg(long)]
         day: Option<String>,
+    },
+    /// Outside material into a trip by link (Omnix gap 100): video, music
+    /// or a sound effect through yt-dlp, a picture read by ffmpeg (as PNG);
+    /// into its folder, with a line in its LICENSES.md.
+    Fetch {
+        trip: PathBuf,
+        url: String,
+        #[arg(long, value_enum, default_value = "video")]
+        kind: fetch::Kind,
+        /// Only from here (`0:12`, `1:02:03`, seconds).
+        #[arg(long)]
+        from: Option<String>,
+        /// Only to here.
+        #[arg(long)]
+        to: Option<String>,
+        /// The file's name (default: the source's title).
+        #[arg(long)]
+        name: Option<String>,
+    },
+    /// Files taken into a trip as outside material: each into its folder
+    /// by its ending (a sound up to 30 s is a sound effect, else music;
+    /// pictures as PNG) or as `--kind`, with a licence line to fill in.
+    Take {
+        trip: PathBuf,
+        #[arg(required = true)]
+        files: Vec<PathBuf>,
+        #[arg(long, value_enum)]
+        kind: Option<fetch::Kind>,
     },
     /// The TMP place (gap 117): its videos by day and where each went;
     /// filing them into a trip.
@@ -397,6 +426,33 @@ fn places_cmd(cmd: Command) -> Result<(), Box<dyn std::error::Error>> {
 }
 
 /// One trip: its title, videos added, its about, its old edits tidied.
+/// `fetch` and `take`: outside material into a trip.
+fn fetch_cmd(cmd: Command) -> Result<(), Box<dyn std::error::Error>> {
+    let in_trip = |trip: &std::path::Path| if dailix_sheet::Layout::new(trip).is_project() { Ok(()) } else { Err(format!("not a Dailix trip: {}", trip.display())) };
+    match cmd {
+        Command::Fetch { trip, url, kind, from, to, name } => {
+            in_trip(&trip)?;
+            let time = |t: Option<String>| t.map(|t| fetch::seconds(&t).ok_or(format!("not a time: {t}"))).transpose();
+            let req = fetch::Request { url, kind, span: (time(from)?, time(to)?), name };
+            for f in fetch::fetch(&trip, &req, |_| {})? {
+                println!("{}", f.strip_prefix(&trip).unwrap_or(&f).display());
+            }
+            println!("Its licence: check the line in {}", std::path::Path::new(kind.folder()).join(dailix_sheet::layout::LICENSES).display());
+            Ok(())
+        }
+        Command::Take { trip, files, kind } => {
+            in_trip(&trip)?;
+            for f in files {
+                let kind = kind.or_else(|| fetch::kind_of(&f, omnix::sound::duration(&f).ok())).ok_or(format!("{}: not a video, sound or picture", f.display()))?;
+                let made = fetch::take(&trip, &f, kind)?;
+                println!("{}", made.strip_prefix(&trip).unwrap_or(&made).display());
+            }
+            Ok(())
+        }
+        _ => unreachable!("only fetch and take come here"),
+    }
+}
+
 fn trip_cmd(cmd: Command) -> Result<(), Box<dyn std::error::Error>> {
     match cmd {
         Command::Title { project, title } => {
@@ -482,6 +538,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         Command::Tmp(cmd) => return tmp_cmd(cmd),
         c @ (Command::ImportLegacy { .. } | Command::NewTrip { .. } | Command::Places { .. } | Command::Trips { .. }) => return places_cmd(c),
         c @ (Command::About { .. } | Command::Add { .. } | Command::TidyEdits { .. } | Command::Title { .. }) => return trip_cmd(c),
+        c @ (Command::Fetch { .. } | Command::Take { .. }) => return fetch_cmd(c),
         Command::Keys => {
             print!("{}", help::page());
             return Ok(());
