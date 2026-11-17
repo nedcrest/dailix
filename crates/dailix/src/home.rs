@@ -150,7 +150,7 @@ impl App {
                 self.notice = None;
                 self.pane = pane::Pane::default();
                 self.selected = None;
-                self.outside.open = false;
+                self.outside.close();
                 self.at_home = true;
                 self.trip_open = None;
                 // Closed here, the next start opens here.
@@ -424,7 +424,7 @@ impl App {
         let about = dailix_sheet::project::about(&root);
         self.about = (about.description, about.tags.join(", "));
         self.trip_open = Some(root);
-        self.outside.open = false;
+        self.outside.close();
         self.read_shelves();
     }
 

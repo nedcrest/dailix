@@ -8,7 +8,9 @@ use super::{App, Message, blocking, tip};
 use crate::fetch::{self, Kind};
 use crate::library::Trip;
 use crate::ui;
-use iced::widget::{button, column, container, row, scrollable, space, text, text_input, tooltip};
+use iced::widget::{button, column, container, image, row, scrollable, space, text, text_input, tooltip};
+use omnix::viewer::{Sound, Viewer};
+use std::sync::Mutex;
 use iced::{Alignment, Element, Length, Task};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -29,8 +31,43 @@ pub enum OutsideMsg {
     Dropped(PathBuf),
     /// A fetch or a take done: the files made, or why not.
     Done(Result<Vec<PathBuf>, String>),
-    /// A screen frame while a fetch runs: the bar's share redrawn.
+    /// A screen frame while a fetch runs or the player plays.
     Tick,
+    /// A file picked in its column: shown in the player (none: closed).
+    Show(Option<PathBuf>),
+    /// It read, off the UI thread.
+    Got(PathBuf, Handed),
+    /// The player's ▶/⏸, its bar or waveform dragged, let go.
+    Toggle,
+    Scrub(f64),
+    ScrubDone,
+}
+
+/// A file read for the player, handed over once.
+pub enum Read {
+    Video(Box<omnix::viewer::Loaded>),
+    Sound(omnix::viewer::SoundLoaded),
+}
+
+#[derive(Clone)]
+pub struct Handed(Arc<Mutex<Option<Result<Read, String>>>>);
+
+impl std::fmt::Debug for Handed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Handed")
+    }
+}
+
+/// What the player shows.
+#[derive(Default)]
+enum Preview {
+    #[default]
+    None,
+    Reading,
+    Video(Box<Viewer>),
+    /// A sound, and whether it was playing when a drag paused it.
+    Sound(Sound, bool),
+    Picture(image::Handle),
 }
 
 /// The fetch form as typed, and the fetch under way.
@@ -49,6 +86,9 @@ pub struct Outside {
     pub(super) shelves: Vec<fetch::Shelf>,
     /// The view is open (over the trip's page).
     pub(super) open: bool,
+    /// The file in the player, and the player.
+    shown: Option<PathBuf>,
+    preview: Preview,
 }
 
 impl Outside {
@@ -60,6 +100,23 @@ impl Outside {
 
     pub fn busy(&self) -> bool {
         self.running.is_some()
+    }
+
+    /// The player needs a screen frame: a video playing or seeking, a
+    /// sound playing.
+    pub fn playing(&self) -> bool {
+        match &self.preview {
+            Preview::Video(v) => v.busy(),
+            Preview::Sound(s, _) => s.playing(),
+            _ => false,
+        }
+    }
+
+    /// The view left: closed, its player stopped.
+    pub fn close(&mut self) {
+        self.open = false;
+        self.shown = None;
+        self.preview = Preview::None;
     }
 
     /// The form's request, if its link and times read.
@@ -81,7 +138,12 @@ impl App {
             OutsideMsg::From(s) => o.from = s,
             OutsideMsg::To(s) => o.to = s,
             OutsideMsg::Name(s) => o.name = s,
-            OutsideMsg::Tick => {}
+            OutsideMsg::Tick => match &mut o.preview {
+                Preview::Video(v) => v.tick(),
+                Preview::Sound(s, _) => s.tick(),
+                _ => {}
+            },
+            m @ (OutsideMsg::Show(_) | OutsideMsg::Got(..) | OutsideMsg::Toggle | OutsideMsg::Scrub(_) | OutsideMsg::ScrubDone) => return self.on_outside_player(m),
             OutsideMsg::Fetch(trip) => return self.start_fetch(trip),
             OutsideMsg::Dropped(file) => return self.take_dropped(file),
             OutsideMsg::Done(result) => {
@@ -99,6 +161,55 @@ impl App {
                 }
                 self.read_shelves();
             }
+        }
+        Task::none()
+    }
+
+    /// The player: a file shown (read off the UI thread; a picture at
+    /// once), played, paused, sought.
+    fn on_outside_player(&mut self, msg: OutsideMsg) -> Task<Message> {
+        let o = &mut self.outside;
+        match (msg, &mut o.preview) {
+            (OutsideMsg::Show(path), _) => {
+                o.preview = Preview::None;
+                o.shown = path.clone();
+                let Some(path) = path else { return Task::none() };
+                match fetch::kind_of(&path, None) {
+                    Some(Kind::Picture) => o.preview = Preview::Picture(image::Handle::from_path(&path)),
+                    Some(kind) => {
+                        o.preview = Preview::Reading;
+                        let p = path.clone();
+                        let read = move || if kind == Kind::Video { omnix::viewer::load(&p).map(|l| Read::Video(Box::new(l))) } else { omnix::viewer::load_sound(&p).map(Read::Sound) };
+                        return Task::perform(blocking(move || read().map_err(|e| format!("{e:#}"))), move |r| Message::Outside(OutsideMsg::Got(path.clone(), Handed(Arc::new(Mutex::new(Some(r)))))));
+                    }
+                    None => {}
+                }
+            }
+            (OutsideMsg::Got(path, handed), _) if o.shown.as_ref() == Some(&path) => match handed.0.lock().ok().and_then(|mut x| x.take()) {
+                Some(Ok(Read::Video(l))) => o.preview = Preview::Video(Box::new(Viewer::new(*l))),
+                Some(Ok(Read::Sound(l))) => o.preview = Preview::Sound(Sound::new(l), false),
+                Some(Err(e)) => {
+                    o.preview = Preview::None;
+                    self.error = Some(e);
+                }
+                None => {}
+            },
+            (OutsideMsg::Toggle, Preview::Video(v)) => v.toggle(),
+            (OutsideMsg::Toggle, Preview::Sound(s, _)) => self.error = s.toggle().err(),
+            (OutsideMsg::Scrub(t), Preview::Video(v)) => v.scrub(t),
+            (OutsideMsg::ScrubDone, Preview::Video(v)) => v.scrub_end(),
+            // A sound held while dragged (each seek would restart it), on
+            // again when let go if it was playing.
+            (OutsideMsg::Scrub(t), Preview::Sound(s, resume)) => {
+                *resume |= s.playing();
+                self.error = s.seek(t).and_then(|()| if s.playing() { s.toggle() } else { Ok(()) }).err();
+            }
+            (OutsideMsg::ScrubDone, Preview::Sound(s, resume)) => {
+                if std::mem::take(resume) {
+                    self.error = s.toggle().err();
+                }
+            }
+            _ => {}
         }
         Task::none()
     }
@@ -173,18 +284,18 @@ impl App {
         let go = ui::act(if o.busy() { "Fetching…" } else { "Fetch" }, ui::Kind::Primary).on_press_maybe(ready.then(|| Message::Outside(OutsideMsg::Fetch(trip.root.clone()))));
         let link = column![
             text("By link").size(17),
-            field("a link to a video, a song, a sound or a picture", &o.url, OutsideMsg::Url).on_submit_maybe(ready.then(|| Message::Outside(OutsideMsg::Fetch(trip.root.clone())))),
+            // Fetch beside the link, so it stays in sight however narrow.
+            row![field("a link to a video, a song, a sound or a picture", &o.url, OutsideMsg::Url).on_submit_maybe(ready.then(|| Message::Outside(OutsideMsg::Fetch(trip.root.clone())))), go].spacing(8).align_y(Alignment::Center),
             row![
                 kinds,
-                space().width(12),
                 tip(field("from", &o.from, OutsideMsg::From).width(80), text("Only from here (0:12); empty: the start"), tooltip::Position::Bottom),
                 tip(field("to", &o.to, OutsideMsg::To).width(80), text("Only to here; empty: the end"), tooltip::Position::Bottom),
                 tip(field("name", &o.name, OutsideMsg::Name).width(180), text("The file's name; empty: the source's title"), tooltip::Position::Bottom),
-                space().width(Length::Fill),
-                go,
             ]
             .spacing(8)
-            .align_y(Alignment::Center),
+            .align_y(Alignment::Center)
+            .wrap()
+            .vertical_spacing(8),
         ]
         .spacing(10);
         let drop = container(column![text("Or drop files here").size(17), text("Videos, songs, sounds and pictures from the file manager: each into its folder, pictures as PNG, a sound up to 30 s as a sound effect").size(13).style(text::secondary)].spacing(4).align_x(Alignment::Center))
@@ -192,8 +303,29 @@ impl App {
             .padding(28)
             .align_x(Alignment::Center)
             .style(drop_zone);
-        let shelves = row(o.shelves.iter().map(|s| shelf(&trip.root, s))).spacing(14);
-        column![link, drop, shelves].spacing(22).max_width(1200).into()
+        let shelves = row(o.shelves.iter().map(|s| shelf(&trip.root, s, o.shown.as_deref()))).spacing(14);
+        let files = column![link, drop, shelves].spacing(22).width(Length::FillPortion(3));
+        match &o.shown {
+            Some(path) => row![files, container(self.outside_player(path)).width(Length::FillPortion(2))].spacing(20).into(),
+            None => files.max_width(1200).into(),
+        }
+    }
+
+    /// The picked file in its player: a video's, a sound's waveform, a
+    /// picture; its name over it, ✕ closing it.
+    fn outside_player<'a>(&'a self, path: &'a std::path::Path) -> Element<'a, Message> {
+        let to = |m: OutsideMsg| Message::Outside(m);
+        let controls = || super::player_ui::Controls { toggle: to(OutsideMsg::Toggle), scrub: |t| Message::Outside(OutsideMsg::Scrub(t)), done: to(OutsideMsg::ScrubDone) };
+        let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        let head = row![text(name).size(15), space().width(Length::Fill), ui::small("✕", ui::Kind::Quiet).on_press(to(OutsideMsg::Show(None)))].align_y(Alignment::Center);
+        let body: Element<'a, Message> = match &self.outside.preview {
+            Preview::Video(v) => super::player_ui::video(v, 300.0, controls()),
+            Preview::Sound(snd, _) => super::player_ui::sound(snd, 140.0, 520.0, controls()),
+            Preview::Picture(h) => image(h.clone()).height(360).into(),
+            Preview::Reading => text("Opening…").size(13).style(text::secondary).into(),
+            Preview::None => text("Can't be shown here").size(13).style(text::secondary).into(),
+        };
+        column![head, body].spacing(10).into()
     }
 }
 
@@ -205,6 +337,13 @@ fn way_in(theme: &iced::Theme, status: button::Status) -> button::Style {
     button::Style { background: Some(bg.into()), text_color: p.background.base.text, border: iced::Border { color: p.primary.base.color, width: 1.5, radius: 10.0.into() }, ..Default::default() }
 }
 
+/// The file in the player, in its column: framed in the accent, its
+/// lines as readable as the others'.
+fn shown_entry(theme: &iced::Theme, status: button::Status) -> button::Style {
+    let p = theme.extended_palette();
+    button::Style { border: iced::Border { color: p.primary.strong.color, width: 1.5, radius: 4.0.into() }, ..button::text(theme, status) }
+}
+
 /// The drop place: a dashed-looking frame, as file drops are shown.
 fn drop_zone(theme: &iced::Theme) -> container::Style {
     let p = theme.extended_palette();
@@ -213,7 +352,7 @@ fn drop_zone(theme: &iced::Theme) -> container::Style {
 
 /// One kind's column: its heading (a click shows the folder), then each
 /// file with its licence and whom to credit, or that they're to check.
-fn shelf<'a>(root: &std::path::Path, s: &'a fetch::Shelf) -> Element<'a, Message> {
+fn shelf<'a>(root: &std::path::Path, s: &'a fetch::Shelf, shown: Option<&std::path::Path>) -> Element<'a, Message> {
     let check = if s.to_check() > 0 { format!(" · ⚠ {}", s.to_check()) } else { String::new() };
     let head = tip(ui::small(format!("{} · {}{check}", s.kind.name(), s.entries.len()), ui::Kind::Quiet).on_press(Message::ShowFolder(root.join(s.kind.folder()))), text("Show the folder; fill in its LICENSES.md by hand"), tooltip::Position::Bottom);
     let entry = |e: &'a fetch::Entry| -> Element<'a, Message> {
@@ -222,7 +361,10 @@ fn shelf<'a>(root: &std::path::Path, s: &'a fetch::Shelf) -> Element<'a, Message
             (Some(l), None) => format!("{l} · ⚠ credit to check"),
             (None, _) => "⚠ licence to check".to_owned(),
         };
-        column![text(e.file.as_str()).size(13), text(terms).size(11).style(if e.to_check() { text::warning } else { text::secondary })].spacing(1).into()
+        let here = e.path.is_some() && e.path.as_deref() == shown;
+        let body = column![text(e.file.as_str()).size(13), text(terms).size(11).style(if e.to_check() { text::warning } else { text::secondary })].spacing(1);
+        // A click shows it in the player; the one shown on a lighter ground.
+        button(body).padding([2, 4]).width(Length::Fill).style(if here { shown_entry } else { button::text }).on_press_maybe(e.path.clone().map(|p| Message::Outside(OutsideMsg::Show(Some(p))))).into()
     };
     let list: Element<'a, Message> = if s.entries.is_empty() { text("none yet").size(12).style(text::secondary).into() } else { scrollable(column(s.entries.iter().map(entry)).spacing(8)).height(Length::Shrink).into() };
     column![head, list].spacing(8).width(Length::FillPortion(1)).into()

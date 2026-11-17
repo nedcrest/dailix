@@ -11,7 +11,7 @@ use super::pane::Slot;
 use super::{App, Message, blocking, tip};
 use crate::tmp::{self, Raw};
 use crate::ui;
-use iced::widget::{checkbox, column, container, image, pick_list, row, rule, scrollable, slider, space, text, text_input, tooltip};
+use iced::widget::{checkbox, column, container, image, pick_list, row, rule, scrollable, space, text, text_input, tooltip};
 use iced::{Alignment, Element, Length, Task};
 use omnix::viewer::Viewer;
 use std::path::PathBuf;
@@ -456,20 +456,8 @@ impl App {
         let Some(v) = &s.viewer else {
             return column![text(name).size(15), container(text(if s.showing.is_some() { "Opening…" } else { "" }).size(13).style(text::secondary)).height(tall).center_y(tall)].spacing(6).into();
         };
-        let (h, w) = (tall, tall * v.aspect());
-        let picture: Element<'_, Message> = match v.picture() {
-            Some(p) => iced::widget::shader(p).width(w).height(h).into(),
-            None => container(text("…")).width(w).height(h).center_x(w).center_y(h).into(),
-        };
-        let bar = row![
-            ui::small(if v.playing() { "⏸" } else { "▶" }, ui::Kind::Secondary).on_press(to(SortMsg::Toggle)),
-            slider(0.0..=v.duration().max(0.01), v.position(), |t| Message::Sort(SortMsg::Scrub(t))).step(0.01).on_release(to(SortMsg::ScrubDone)),
-            text(format!("{} / {}", dailix_sheet::clock(v.position(), 1), dailix_sheet::clock(v.duration(), 1))).size(13).style(text::secondary),
-        ]
-        .spacing(10)
-        .align_y(Alignment::Center)
-        .width(w.max(360.0));
-        column![text(name).size(15), container(picture).center_x(Length::Fill), container(bar).center_x(Length::Fill)].spacing(6).into()
+        let controls = super::player_ui::Controls { toggle: to(SortMsg::Toggle), scrub: |t| Message::Sort(SortMsg::Scrub(t)), done: to(SortMsg::ScrubDone) };
+        column![text(name).size(15), super::player_ui::video(v, tall, controls)].spacing(6).into()
     }
 
     /// The tiles, a row of them a day.

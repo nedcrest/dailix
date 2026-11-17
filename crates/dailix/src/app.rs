@@ -24,6 +24,8 @@ mod new_trip;
 mod sorter;
 #[path = "parts_view.rs"]
 mod parts_view;
+#[path = "player_ui.rs"]
+mod player_ui;
 #[path = "outside_view.rs"]
 mod outside_view;
 #[path = "sorter_archive.rs"]
@@ -595,7 +597,7 @@ impl App {
         };
         // A fetch's share in the bar, redrawn while it runs; files dropped
         // on a trip's page, taken in.
-        let keys = if self.outside.busy() { iced::Subscription::batch([keys, iced::window::frames().map(|_| Message::Outside(outside_view::OutsideMsg::Tick))]) } else { keys };
+        let keys = if self.outside.busy() || self.outside.playing() { iced::Subscription::batch([keys, iced::window::frames().map(|_| Message::Outside(outside_view::OutsideMsg::Tick))]) } else { keys };
         let keys = if matches!(self.place(), bar::Place::Outside(_)) {
             let drops = iced::event::listen_with(|e, _, _| match e {
                 iced::Event::Window(iced::window::Event::FileDropped(path)) => Some(Message::Outside(outside_view::OutsideMsg::Dropped(path))),
@@ -843,6 +845,10 @@ impl App {
         }
         if mods.alt() && matches!(key.as_ref(), Key::Named(Named::ArrowLeft)) {
             return self.back();
+        }
+        // The outside material's player: Space plays or pauses it.
+        if matches!(self.place(), bar::Place::Outside(_)) && matches!(key.as_ref(), Key::Named(Named::Space)) {
+            return self.update(Message::Outside(outside_view::OutsideMsg::Toggle));
         }
         if self.sorter.is_some() && self.at_home {
             if matches!(key.as_ref(), Key::Named(Named::Escape)) {

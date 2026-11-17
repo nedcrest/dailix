@@ -284,6 +284,8 @@ pub fn fetch(trip: &Path, req: &Request, mut on_progress: impl FnMut(f64)) -> Re
 #[derive(Clone, Debug, PartialEq)]
 pub struct Entry {
     pub file: String,
+    /// Where it is (none for a line read on its own, `licence_lines`).
+    pub path: Option<PathBuf>,
     pub from: Option<String>,
     pub licence: Option<String>,
     pub credit: Option<String>,
@@ -304,13 +306,25 @@ pub fn licence_lines(text: &str) -> Vec<Entry> {
         .filter_map(|l| {
             let cells: Vec<&str> = l.trim().strip_prefix('|')?.split('|').map(str::trim).collect();
             let file = cells.first()?.strip_prefix('`')?.strip_suffix('`')?;
-            Some(Entry { file: file.to_owned(), from: cells.get(1).and_then(|c| known(c)), licence: cells.get(2).and_then(|c| known(c)), credit: cells.get(3).and_then(|c| known(c)) })
+            Some(Entry { file: file.to_owned(), path: None, from: cells.get(1).and_then(|c| known(c)), licence: cells.get(2).and_then(|c| known(c)), credit: cells.get(3).and_then(|c| known(c)) })
         })
         .collect()
 }
 
-/// One kind's folder in a trip: its files, by name, each with its
-/// licence line (the last one for it, if written twice).
+/// Which column a file in kind `folder`'s folder shows in: by what it
+/// is (a picture put among the videos is a picture), a sound by its
+/// folder (music or effect), anything else by its folder.
+pub fn kind_in(folder: Kind, path: &Path) -> Kind {
+    match kind_of(path, None) {
+        Some(Kind::Music | Kind::Sfx) if matches!(folder, Kind::Music | Kind::Sfx) => folder,
+        Some(k) => k,
+        None => folder,
+    }
+}
+
+/// One kind's files in a trip, from whichever of its outside folders
+/// they're in, by name, each with its licence line (the last one for it,
+/// if written twice).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Shelf {
     pub kind: Kind,
@@ -326,17 +340,23 @@ impl Shelf {
 /// Each kind's folder in `trip`, its files (not its LICENSES.md) with
 /// their licence lines.
 pub fn shelves(trip: &Path) -> Vec<Shelf> {
-    [Kind::Video, Kind::Music, Kind::Sfx, Kind::Picture]
-        .into_iter()
-        .map(|kind| {
-            let dir = trip.join(kind.folder());
-            let lines = std::fs::read_to_string(dir.join(layout::LICENSES)).map(|t| licence_lines(&t)).unwrap_or_default();
-            let mut names: Vec<String> = std::fs::read_dir(&dir).map_or_else(|_| Vec::new(), |r| r.flatten().filter(|e| e.path().is_file() && e.file_name() != layout::LICENSES).map(|e| e.file_name().to_string_lossy().into_owned()).collect());
-            names.sort();
-            let entries = names.into_iter().map(|file| lines.iter().rev().find(|l| l.file == file).cloned().unwrap_or(Entry { file, from: None, licence: None, credit: None })).collect();
-            Shelf { kind, entries }
-        })
-        .collect()
+    const KINDS: [Kind; 4] = [Kind::Video, Kind::Music, Kind::Sfx, Kind::Picture];
+    let mut shelves: Vec<Shelf> = KINDS.map(|kind| Shelf { kind, entries: Vec::new() }).to_vec();
+    for folder in KINDS {
+        let dir = trip.join(folder.folder());
+        let lines = std::fs::read_to_string(dir.join(layout::LICENSES)).map(|t| licence_lines(&t)).unwrap_or_default();
+        for path in std::fs::read_dir(&dir).map_or_else(|_| Vec::new(), |r| r.flatten().map(|e| e.path()).filter(|p| p.is_file() && p.file_name().is_some_and(|n| n != layout::LICENSES)).collect()) {
+            let file = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+            let line = lines.iter().rev().find(|l| l.file == file).cloned();
+            let entry = Entry { path: Some(path.clone()), ..line.unwrap_or(Entry { file, path: None, from: None, licence: None, credit: None }) };
+            let kind = kind_in(folder, &path);
+            shelves.iter_mut().find(|s| s.kind == kind).expect("every kind has a shelf").entries.push(entry);
+        }
+    }
+    for s in &mut shelves {
+        s.entries.sort_by(|a, b| a.file.cmp(&b.file));
+    }
+    shelves
 }
 
 #[cfg(test)]
@@ -399,6 +419,14 @@ mod tests {
     }
 
     #[test]
+    fn a_file_shows_by_what_it_is_a_sound_by_its_folder() {
+        assert_eq!(kind_in(Kind::Video, Path::new("frame.png")), Kind::Picture);
+        assert_eq!(kind_in(Kind::Sfx, Path::new("long.wav")), Kind::Sfx);
+        assert_eq!(kind_in(Kind::Video, Path::new("song.mp3")), Kind::Music);
+        assert_eq!(kind_in(Kind::Picture, Path::new("notes.txt")), Kind::Picture);
+    }
+
+    #[test]
     fn licence_lines_are_read_back_with_what_is_left_to_check() {
         let text = "# Music\n\n| file | source | licence | credit |\n|------|--------|---------|--------|\n| `song.flac` | https://x (2030-05-01) | CC BY 4.0 | Some One |\n| `old.wav` | https://y | ⚠ уточнити | ⚠ уточнити | 2026-08-01 |\n";
         let lines = licence_lines(text);
@@ -424,6 +452,11 @@ mod tests {
         let sfx = shelves(&trip).into_iter().find(|s| s.kind == Kind::Sfx).unwrap();
         assert_eq!((sfx.entries.len(), sfx.to_check()), (2, 2));
         assert_eq!(sfx.entries[0].from.as_deref().map(|f| f.starts_with("dropped in: Ding Dong.wav")), Some(true));
+        // A picture put among the videos shows with the pictures.
+        std::fs::write(trip.join("06_external/frame.png"), b"png").unwrap();
+        let all = shelves(&trip);
+        let of = |k: Kind| all.iter().find(|s| s.kind == k).unwrap().entries.iter().map(|e| e.file.clone()).collect::<Vec<_>>();
+        assert_eq!((of(Kind::Video), of(Kind::Picture)), (vec![], vec!["frame.png".to_owned()]));
         std::fs::remove_dir_all(&trip).unwrap();
     }
 
