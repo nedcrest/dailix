@@ -45,7 +45,7 @@ type Error = Box<dyn std::error::Error>;
 /// The numbered folders whose material is carried over as it is; the
 /// pictures' too, under their name now (`PICTURES`), from the old name or
 /// the new (audit A7: the old was carried as it was, the new not at all).
-const CARRIED: [&str; 4] = ["02_audio", "06_external", "07_sfx", "09_luts"];
+const CARRIED: [&str; 4] = ["02_audio", dailix_sheet::layout::EXTERNAL, dailix_sheet::layout::SFX, dailix_sheet::layout::LUTS];
 const PICTURES_FROM: [&str; 2] = [dailix_sheet::layout::OLD_PICTURES, dailix_sheet::layout::PICTURES];
 
 /// Every file under `from`, to the same place under `to` (hidden files and
