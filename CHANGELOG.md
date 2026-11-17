@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- **Stinger packs** (Omnix gap 25d): a fifth kind of outside material,
+  fetched or dropped into a folder every trip shares, cut into
+  transitions in Omnix with **→ Cut in Omnix**.
 - **Outside material** (Omnix gap 100): music, sound effects and video
   by link through yt-dlp (a stretch of it if you like), pictures by
   link or dropped in as PNG, files dropped on a trip's page; each into
