@@ -248,7 +248,7 @@ impl App {
         let Some(trip) = self.trip_open.clone() else { return Task::none() };
         Task::perform(
             blocking(move || {
-                let kind = fetch::kind_of(&file, omnix::sound::duration(&file).ok()).ok_or(format!("{}: not a video, sound or picture", file.file_name().unwrap_or_default().to_string_lossy()))?;
+                let kind = fetch::kind_of_file(&file)?;
                 fetch::take(&trip, &file, kind).map(|f| vec![f])
             }),
             |r| Message::Outside(OutsideMsg::Taken(r)),
@@ -290,7 +290,7 @@ impl App {
     pub(super) fn outside_page<'a>(&'a self, trip: &'a Trip) -> Element<'a, Message> {
         let o = &self.outside;
         let kind = o.kind.unwrap_or(Kind::Video);
-        let kinds = row([Kind::Video, Kind::Music, Kind::Sfx, Kind::Picture].map(|k| ui::act(k.name(), if k == kind { ui::Kind::Primary } else { ui::Kind::Secondary }).on_press(Message::Outside(OutsideMsg::Kind(k))).into())).spacing(4);
+        let kinds = row(Kind::ALL.map(|k| ui::act(k.name(), if k == kind { ui::Kind::Primary } else { ui::Kind::Secondary }).on_press(Message::Outside(OutsideMsg::Kind(k))).into())).spacing(4);
         let field = |hint: &'static str, value: &'a str, on: fn(String) -> OutsideMsg| text_input(hint, value).size(15).padding(8).on_input(move |s| Message::Outside(on(s)));
         let ready = !o.busy() && !o.url.trim().is_empty();
         let go = ui::act(if o.busy() { "Fetching…" } else { "Fetch" }, ui::Kind::Primary).on_press_maybe(ready.then(|| Message::Outside(OutsideMsg::Fetch(trip.root.clone()))));

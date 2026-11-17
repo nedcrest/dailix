@@ -425,7 +425,6 @@ fn places_cmd(cmd: Command) -> Result<(), Box<dyn std::error::Error>> {
     }
 }
 
-/// One trip: its title, videos added, its about, its old edits tidied.
 /// `fetch` and `take`: outside material into a trip.
 fn fetch_cmd(cmd: Command) -> Result<(), Box<dyn std::error::Error>> {
     let in_trip = |trip: &std::path::Path| if dailix_sheet::Layout::new(trip).is_project() { Ok(()) } else { Err(format!("not a Dailix trip: {}", trip.display())) };
@@ -443,7 +442,7 @@ fn fetch_cmd(cmd: Command) -> Result<(), Box<dyn std::error::Error>> {
         Command::Take { trip, files, kind } => {
             in_trip(&trip)?;
             for f in files {
-                let kind = kind.or_else(|| fetch::kind_of(&f, omnix::sound::duration(&f).ok())).ok_or(format!("{}: not a video, sound or picture", f.display()))?;
+                let kind = kind.map_or_else(|| fetch::kind_of_file(&f), Ok)?;
                 let made = fetch::take(&trip, &f, kind)?;
                 println!("{}", made.strip_prefix(&trip).unwrap_or(&made).display());
             }
@@ -453,6 +452,7 @@ fn fetch_cmd(cmd: Command) -> Result<(), Box<dyn std::error::Error>> {
     }
 }
 
+/// One trip: its title, videos added, its about, its old edits tidied.
 fn trip_cmd(cmd: Command) -> Result<(), Box<dyn std::error::Error>> {
     match cmd {
         Command::Title { project, title } => {

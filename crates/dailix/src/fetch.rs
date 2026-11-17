@@ -23,6 +23,8 @@ pub enum Kind {
 }
 
 impl Kind {
+    pub const ALL: [Kind; 4] = [Kind::Video, Kind::Music, Kind::Sfx, Kind::Picture];
+
     /// Its folder in a trip.
     pub fn folder(self) -> &'static str {
         match self {
@@ -54,13 +56,23 @@ pub fn kind_of(path: &Path, duration: Option<f64>) -> Option<Kind> {
     let is = |list: &[&str]| list.contains(&ext.as_str());
     if is(VIDEO_EXT) {
         Some(Kind::Video)
-    } else if is(PICTURE_EXT) || ext == "gif" {
+    } else if is(PICTURE_EXT) || is(ALSO_PICTURES) {
         Some(Kind::Picture)
     } else if is(SOUND_EXT) {
         Some(if duration.is_some_and(|d| d <= SFX_LONGEST) { Kind::Sfx } else { Kind::Music })
     } else {
         None
     }
+}
+
+/// Pictures taken in though the bin doesn't list them: made PNG on the
+/// way in.
+const ALSO_PICTURES: &[&str] = &["gif"];
+
+/// What the file at `path` is, its length read for a sound; or that it's
+/// none of them (the window's drop and `dailix take` alike).
+pub fn kind_of_file(path: &Path) -> Res<Kind> {
+    kind_of(path, omnix::sound::duration(path).ok()).ok_or(format!("{}: not a video, sound or picture", path.file_name().unwrap_or_default().to_string_lossy()))
 }
 
 /// A time as people type it: `12`, `12.5`, `0:12`, `1:02:03`; seconds.
@@ -371,9 +383,8 @@ impl Shelf {
 /// Each kind's folder in `trip`, its files (not its LICENSES.md) with
 /// their licence lines.
 pub fn shelves(trip: &Path) -> Vec<Shelf> {
-    const KINDS: [Kind; 4] = [Kind::Video, Kind::Music, Kind::Sfx, Kind::Picture];
-    let mut shelves: Vec<Shelf> = KINDS.map(|kind| Shelf { kind, entries: Vec::new() }).to_vec();
-    for folder in KINDS {
+    let mut shelves: Vec<Shelf> = Kind::ALL.map(|kind| Shelf { kind, entries: Vec::new() }).to_vec();
+    for folder in Kind::ALL {
         let dir = trip.join(folder.folder());
         let lines = std::fs::read_to_string(dir.join(layout::LICENSES)).map(|t| licence_lines(&t)).unwrap_or_default();
         for path in std::fs::read_dir(&dir).map_or_else(|_| Vec::new(), |r| r.flatten().map(|e| e.path()).filter(|p| p.is_file() && p.file_name().is_some_and(|n| n != layout::LICENSES)).collect()) {

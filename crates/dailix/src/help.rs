@@ -17,7 +17,7 @@ pub const WAY: [(&str, &str); 7] = [
 ];
 
 /// The groups: a title and its lines (keys, what they do).
-pub const GROUPS: [(&str, &[(&str, &str)]); 6] = [
+pub const GROUPS: [(&str, &[(&str, &str)]); 7] = [
     (
         "Clips",
         &[
@@ -85,6 +85,14 @@ pub const GROUPS: [(&str, &[(&str, &str)]); 6] = [
             ("Space", "play, pause"),
             ("Enter", "file the picked into the trip"),
             ("Esc", "back to the trips"),
+        ],
+    ),
+    (
+        "Outside material",
+        &[
+            ("click a file", "show it in the player"),
+            ("Space", "play, pause"),
+            ("click or drag on a waveform", "go there"),
         ],
     ),
 ];
