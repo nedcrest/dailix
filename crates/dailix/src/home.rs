@@ -423,6 +423,7 @@ impl App {
         let about = dailix_sheet::project::about(&root);
         self.about = (about.description, about.tags.join(", "));
         self.trip_open = Some(root);
+        self.read_shelves();
     }
 
     /// The open trip's description and tags written, if they changed.
@@ -645,7 +646,7 @@ impl App {
             edits = edits.push(iced::widget::row(trip.edits.iter().map(|e| column![self.edit_card(e, ""), more(e)].spacing(2).width(EDIT_CARD).into())).spacing(14).wrap().vertical_spacing(14));
         }
         let cards = (!self.trip_folded.contains("Days")).then(|| iced::widget::row(trip.days.iter().map(|d| self.day_card(trip, d))).spacing(10).wrap().vertical_spacing(10));
-        column![head, about, edits, self.trip_parts(trip), self.fold_head("Days", trip.days.len())].push(cards).spacing(12).into()
+        column![head, about, edits, self.trip_parts(trip), self.trip_outside(trip), self.fold_head("Days", trip.days.len())].push(cards).spacing(12).into()
     }
 
     /// A section's heading on a trip's page: a click folds it away or back

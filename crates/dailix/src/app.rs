@@ -24,6 +24,8 @@ mod new_trip;
 mod sorter;
 #[path = "parts_view.rs"]
 mod parts_view;
+#[path = "outside_view.rs"]
+mod outside_view;
 #[path = "sorter_archive.rs"]
 mod sorter_archive;
 
@@ -170,6 +172,8 @@ struct App {
     part_naming: Option<(PathBuf, String, String)>,
     /// A trip's page's sections folded away (Edits, Parts, Days).
     trip_folded: HashSet<&'static str>,
+    /// The open trip's outside material: its folders, the fetch form.
+    outside: outside_view::Outside,
     /// A part asked about before it goes (with its videos or not).
     part_removing: Option<parts_view::Removal>,
     /// Shift and Ctrl as they are now.
@@ -316,6 +320,7 @@ enum Message {
     Sort(sorter::SortMsg),
     /// A trip's parts (gap 117).
     Part(parts_view::PartMsg),
+    Outside(outside_view::OutsideMsg),
     /// A trip's page's section folded away, or back.
     FoldTrip(&'static str),
 }
@@ -409,7 +414,7 @@ impl App {
             Start::NewTrip => (None, true),
         };
         let settings = Settings::load();
-        let mut app = App { project: None, error: None, notice: None, making: HashSet::new(), voice_makes: HashSet::new(), drafts: HashMap::new(), dirty: HashSet::new(), selected: None, pane: pane::Pane::default(), height: 920.0, scale: settings.scale.unwrap_or(1.0), width: 1500.0, pane_share: settings.pane_share.unwrap_or(pane::SHARE), grip: None, help: false, settings_open: None, at_home: true, card_hover: None, edit_frames: Default::default(), trips: Vec::new(), places: Vec::new(), naming: None, choosing: None, deleting: None, trip_open: None, about: Default::default(), new_trip: None, menu: None, about_open: false, adding: HashSet::new(), change_error: None, close_anyway: false, filter: Default::default(), tile_hover: None, sorter: None, tmp_new: 0, part: None, part_naming: None, trip_folded: HashSet::new(), part_removing: None, mods: Default::default(), group: Vec::new(), group_anchor: None, group_part: String::new(), how_open: false, folded: HashSet::new(), story_edits: 0, days_list: true, making_edits: HashSet::new(), settings };
+        let mut app = App { project: None, error: None, notice: None, making: HashSet::new(), voice_makes: HashSet::new(), drafts: HashMap::new(), dirty: HashSet::new(), selected: None, pane: pane::Pane::default(), height: 920.0, scale: settings.scale.unwrap_or(1.0), width: 1500.0, pane_share: settings.pane_share.unwrap_or(pane::SHARE), grip: None, help: false, settings_open: None, at_home: true, card_hover: None, edit_frames: Default::default(), trips: Vec::new(), places: Vec::new(), naming: None, choosing: None, deleting: None, trip_open: None, about: Default::default(), new_trip: None, menu: None, about_open: false, adding: HashSet::new(), change_error: None, close_anyway: false, filter: Default::default(), tile_hover: None, sorter: None, tmp_new: 0, part: None, part_naming: None, trip_folded: HashSet::new(), outside: Default::default(), part_removing: None, mods: Default::default(), group: Vec::new(), group_anchor: None, group_part: String::new(), how_open: false, folded: HashSet::new(), story_edits: 0, days_list: true, making_edits: HashSet::new(), settings };
         // A project named opens; else where the window was left (home on
         // the first run, or when it was left there).
         app.refresh_home();
@@ -588,6 +593,18 @@ impl App {
             }
             None => keys,
         };
+        // A fetch's share in the bar, redrawn while it runs; files dropped
+        // on a trip's page, taken in.
+        let keys = if self.outside.busy() { iced::Subscription::batch([keys, iced::window::frames().map(|_| Message::Outside(outside_view::OutsideMsg::Tick))]) } else { keys };
+        let keys = if matches!(self.place(), bar::Place::Trip(_)) {
+            let drops = iced::event::listen_with(|e, _, _| match e {
+                iced::Event::Window(iced::window::Event::FileDropped(path)) => Some(Message::Outside(outside_view::OutsideMsg::Dropped(path))),
+                _ => None,
+            });
+            iced::Subscription::batch([keys, drops])
+        } else {
+            keys
+        };
         // The player's frames, every screen frame while it plays or seeks.
         if self.pane_busy() {
             iced::Subscription::batch([keys, size, iced::window::frames().map(|_| Message::Pane(pane::PaneMsg::Tick))])
@@ -690,6 +707,7 @@ impl App {
             Message::Pane(msg) => return self.on_pane(msg),
             Message::Sort(msg) => return self.on_sort(msg),
             Message::Part(msg) => return self.on_part(msg),
+            Message::Outside(msg) => return self.on_outside(msg),
             Message::Resized(s) => {
                 self.height = s.height;
                 self.width = s.width;

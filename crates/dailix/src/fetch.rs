@@ -85,6 +85,26 @@ pub struct Request {
     pub name: Option<String>,
 }
 
+impl Request {
+    /// A request as typed in the window: a web link; the times empty or
+    /// read by `seconds`, the start before the end; an empty name none.
+    pub fn typed(url: &str, kind: Kind, (from, to): (&str, &str), name: &str) -> Result<Request, String> {
+        let url = url.trim();
+        if !(url.starts_with("http://") || url.starts_with("https://")) {
+            return Err("a link starts with http:// or https://".into());
+        }
+        let time = |t: &str| if t.trim().is_empty() { Ok(None) } else { seconds(t).map(Some).ok_or(format!("not a time: {t} (e.g. 0:12)")) };
+        let span = (time(from)?, time(to)?);
+        if let (Some(a), Some(b)) = span
+            && a >= b
+        {
+            return Err(format!("{from} isn't before {to}"));
+        }
+        let name = Some(name.trim().to_owned()).filter(|n| !n.is_empty());
+        Ok(Request { url: url.to_owned(), kind, span, name })
+    }
+}
+
 /// What yt-dlp prints for each file it made: tab-separated, so a title
 /// with spaces stays whole.
 const PRINTED: &str = "after_move:DAILIX\t%(filepath)s\t%(license)s\t%(uploader)s\t%(webpage_url)s";
@@ -259,6 +279,29 @@ pub fn fetch(trip: &Path, req: &Request, mut on_progress: impl FnMut(f64)) -> Re
     Ok(got.into_iter().map(|g| g.file).collect())
 }
 
+/// One kind's folder in a trip, as its page shows it: how many files,
+/// and how many of their licence lines still say «to check».
+#[derive(Clone, Debug, PartialEq)]
+pub struct Shelf {
+    pub kind: Kind,
+    pub files: usize,
+    pub to_check: usize,
+}
+
+/// Each kind's folder in `trip`: its files (not its LICENSES.md) and its
+/// lines left to check.
+pub fn shelves(trip: &Path) -> Vec<Shelf> {
+    [Kind::Video, Kind::Music, Kind::Sfx, Kind::Picture]
+        .into_iter()
+        .map(|kind| {
+            let dir = trip.join(kind.folder());
+            let files = std::fs::read_dir(&dir).map_or(0, |r| r.flatten().filter(|e| e.path().is_file() && e.file_name() != layout::LICENSES).count());
+            let to_check = std::fs::read_to_string(dir.join(layout::LICENSES)).map_or(0, |t| t.lines().filter(|l| l.starts_with("| `") && l.contains("⚠ to check")).count());
+            Shelf { kind, files, to_check }
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -281,6 +324,15 @@ mod tests {
         for bad in ["", "a", "1:2:3:4", "1.5:10", "-3"] {
             assert_eq!(seconds(bad), None, "{bad}");
         }
+    }
+
+    #[test]
+    fn a_typed_request_needs_a_web_link_and_times_in_order() {
+        let r = Request::typed(" https://example.org/v ", Kind::Music, ("0:10", ""), "  ").unwrap();
+        assert_eq!((r.url.as_str(), r.span, r.name), ("https://example.org/v", (Some(10.0), None), None));
+        assert!(Request::typed("example.org/v", Kind::Music, ("", ""), "").is_err());
+        assert!(Request::typed("https://x", Kind::Music, ("0:20", "0:10"), "").is_err());
+        assert!(Request::typed("https://x", Kind::Music, ("soon", ""), "").is_err());
     }
 
     #[test]
@@ -323,6 +375,8 @@ mod tests {
         let notes = std::fs::read_to_string(trip.join("07_sfx/LICENSES.md")).unwrap();
         assert!(notes.starts_with("# Sound effects") && notes.contains("| `ding-dong-2.wav` | dropped in: Ding Dong.wav ("), "{notes}");
         assert!(!notes.contains(&trip.to_string_lossy().into_owned()), "no path of this computer");
+        let sfx = shelves(&trip).into_iter().find(|s| s.kind == Kind::Sfx).unwrap();
+        assert_eq!((sfx.files, sfx.to_check), (2, 2));
         std::fs::remove_dir_all(&trip).unwrap();
     }
 

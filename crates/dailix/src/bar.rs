@@ -114,6 +114,7 @@ impl App {
             let filing = s.filing.as_ref().map(|f| format!("filing {} of {}", f.done + 1, f.total));
             filing.or_else(|| s.moving.as_ref().map(|m| format!("{} {} of {}", if m.free { "freeing" } else { "archiving" }, m.done + 1, m.total)))
         });
+        let job = job.or_else(|| self.outside.job());
         let busy = busy_line(self.making.len(), self.adding.len(), self.making_edits.len(), self.voice_makes.len(), job);
         if !busy.is_empty() {
             bar = bar.push(text(format!("⟳ {busy}")).size(13).style(text::secondary));
