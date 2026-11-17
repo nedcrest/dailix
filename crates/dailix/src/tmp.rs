@@ -369,7 +369,12 @@ fn follow_into_trip(tmp: &Path, files: &[PathBuf], sources: Option<&Path>) -> Re
             continue;
         }
         let moved = crate::archive::relocate(a, filed, sources).map_err(|e| format!("filed, but its archive copy didn't follow: {e}"))?;
+        // Every video archived as that one copy follows it (audit: an
+        // identical twin kept pointing at the trash).
         Ledger::update(tmp, |l| {
+            for v in l.archived.values_mut().filter(|v| v.path == a.path) {
+                *v = moved.clone();
+            }
             l.archived.insert(r.clone(), moved);
         })?;
     }

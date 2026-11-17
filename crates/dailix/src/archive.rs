@@ -24,12 +24,15 @@ pub struct Archived {
 pub const NOT_IN_A_TRIP: &str = "_not-in-a-trip";
 
 /// Where a TMP video goes in the archive: the trip and day it was filed
-/// under, its own name; one in no trip under `_not-in-a-trip/<its day>`
-/// (`no-date` without one).
+/// under, by its name there; one in no trip under `_not-in-a-trip/<its
+/// day>` (`no-date` without one) by its own. Taken by another file,
+/// `archive_one` numbers it.
 pub fn target(sources: &Path, filed: Option<&Filed>, day: Option<&str>, original: &Path) -> PathBuf {
     let name = original.file_name().unwrap_or_default();
     match filed {
-        Some(f) => sources.join(&f.trip).join(&f.day).join(name),
+        // The name it has in the trip: two cameras' DJI_0001 are two
+        // names there (audit, 2026-11-17: the second never archived).
+        Some(f) => sources.join(&f.trip).join(&f.day).join(&f.name),
         None => sources.join(NOT_IN_A_TRIP).join(day.unwrap_or("no-date")).join(name),
     }
 }
@@ -99,11 +102,19 @@ pub fn next(stages: &[Stage]) -> Next {
 /// the copy is the original's. A copy already there with the same hash
 /// is taken as it is; another file in its place is never written over.
 pub fn archive_one(original: &Path, filed: Option<&Filed>, day: Option<&str>, sources: &Path) -> Result<Archived, String> {
-    let to = target(sources, filed, day, original);
     let want = hash(original).map_err(|e| format!("{}: {e}", original.display()))?;
-    if to.exists() {
-        let there = hash(&to).map_err(|e| format!("{}: {e}", to.display()))?;
-        return if there == want { Ok(Archived { path: to, hash: want }) } else { Err(format!("{} is in the archive already and isn't this file", to.display())) };
+    // The place, or `-2`, `-3`… when another file has it; a copy with the
+    // same hash there is this one, taken as it is.
+    let first = target(sources, filed, day, original);
+    let mut to = first.clone();
+    for n in 2.. {
+        if !to.exists() {
+            break;
+        }
+        if hash(&to).map_err(|e| format!("{}: {e}", to.display()))? == want {
+            return Ok(Archived { path: to, hash: want });
+        }
+        to = numbered(&first, n);
     }
     let size = std::fs::metadata(original).map_err(|e| e.to_string())?.len();
     crate::import::copy(&crate::import::Copy { from: original.to_path_buf(), to: to.clone(), size }).map_err(|e| format!("{}: {e}", to.display()))?;
@@ -113,6 +124,16 @@ pub fn archive_one(original: &Path, filed: Option<&Filed>, day: Option<&str>, so
         return Err(format!("{}: the copy reads differently from the original; not kept", to.display()));
     }
     Ok(Archived { path: to, hash: want })
+}
+
+/// `path` with `-n` before its ending: `a/x.MP4` → `a/x-2.MP4`.
+fn numbered(path: &Path, n: u32) -> PathBuf {
+    let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+    let name = match path.extension() {
+        Some(e) => format!("{stem}-{n}.{}", e.to_string_lossy()),
+        None => format!("{stem}-{n}"),
+    };
+    path.with_file_name(name)
 }
 
 /// TMP's video `original` to the trash (with its poster), once its archive
@@ -187,7 +208,8 @@ mod tests {
 
     #[test]
     fn the_archive_keeps_originals_by_trip_and_day() {
-        assert_eq!(target(Path::new("/a"), Some(&filed("2026-08_island", "2026-08-22")), Some("2026-08-22"), Path::new("/tmp-place/card/DJI_0001.MP4")), PathBuf::from("/a/2026-08_island/2026-08-22/DJI_0001.MP4"));
+        assert_eq!(target(Path::new("/a"), Some(&filed("2026-08_island", "2026-08-22")), Some("2026-08-22"), Path::new("/tmp-place/card/DJI_0001.MP4")), PathBuf::from("/a/2026-08_island/2026-08-22/x.MP4"), "its name in the trip");
+        assert_eq!(numbered(Path::new("/a/x.MP4"), 2), PathBuf::from("/a/x-2.MP4"));
         assert_eq!(target(Path::new("/a"), None, Some("2026-08-22"), Path::new("/t/DJI_0002.MP4")), PathBuf::from("/a/_not-in-a-trip/2026-08-22/DJI_0002.MP4"));
         assert_eq!(target(Path::new("/a"), None, None, Path::new("/t/x.mp4")), PathBuf::from("/a/_not-in-a-trip/no-date/x.mp4"));
         assert_eq!(counts(&[Stage::New, Stage::Filed, Stage::Archived]), (2, 1));
@@ -213,10 +235,12 @@ mod tests {
         let f = filed("island", "2026-08-22");
         let a = archive_one(&original, Some(&f), None, &sources).unwrap();
         assert_eq!((std::fs::read(&a.path).unwrap(), a.hash.clone()), (b"the picture".to_vec(), hash(&original).unwrap()));
-        // Again: the copy there is taken; another file in its place isn't overwritten.
+        // Again: the copy there is taken; another file in its place isn't
+        // overwritten: this one goes beside it, numbered.
         assert_eq!(archive_one(&original, Some(&f), None, &sources).unwrap(), a);
         std::fs::write(&a.path, b"something else").unwrap();
-        assert!(archive_one(&original, Some(&f), None, &sources).is_err());
+        let beside = archive_one(&original, Some(&f), None, &sources).unwrap();
+        assert_eq!((beside.path.file_name().unwrap().to_str().unwrap(), std::fs::read(&a.path).unwrap()), ("x-2.MP4", b"something else".to_vec()));
         // A changed copy keeps the original in TMP; so does another original.
         assert!(free_one(&original, &tmp.join("none.jpg"), &a).is_err() && original.is_file());
         std::fs::write(&a.path, b"the picture").unwrap();
@@ -237,7 +261,7 @@ mod tests {
         let a = m.archived.clone().unwrap();
         assert!(m.freed && m.error.is_none() && !original.exists() && a.path.ends_with("_not-in-a-trip/2026-08-22/DJI_0002.MP4") && not_in_a_trip(&a, &sources));
         // Filed later: the copy follows into its trip's day, the old one goes.
-        let moved = relocate(&a, &filed("island", "2026-08-22"), &sources).unwrap();
+        let moved = relocate(&a, &Filed { name: "DJI_0002.MP4".into(), ..filed("island", "2026-08-22") }, &sources).unwrap();
         assert!(moved.path.ends_with("island/2026-08-22/DJI_0002.MP4") && moved.hash == a.hash && !a.path.exists() && !not_in_a_trip(&moved, &sources));
         // No archive to copy into: nothing leaves TMP.
         std::fs::write(&original, b"again").unwrap();

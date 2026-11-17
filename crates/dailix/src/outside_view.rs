@@ -202,11 +202,15 @@ impl App {
             // again when let go if it was playing.
             (OutsideMsg::Scrub(t), Preview::Sound(s, resume)) => {
                 *resume |= s.playing();
-                self.error = s.seek(t).and_then(|()| if s.playing() { s.toggle() } else { Ok(()) }).err();
+                // Held: paused at `t` (a seek while playing would restart it).
+                if s.playing() {
+                    self.error = s.toggle().err();
+                }
+                self.error = s.seek(t).err().or(self.error.take());
             }
             (OutsideMsg::ScrubDone, Preview::Sound(s, resume)) => {
                 if std::mem::take(resume) {
-                    self.error = s.toggle().err();
+                    self.error = s.resume().err();
                 }
             }
             _ => {}
