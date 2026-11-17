@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+- **Outside material** (Omnix gap 100): music, sound effects and video
+  by link through yt-dlp (a stretch of it if you like), pictures by
+  link or dropped in as PNG, files dropped on a trip's page; each into
+  its folder, never over another file, with a line in its
+  `LICENSES.md` (the licence and author filled in when the source says
+  them). The trip's page counts what's there and what's left to check.
+  `dailix fetch` and `dailix take` by command.
+
 ## 0.1.0 — Dailix's first release (2026-11-17)
 
 Dailix is the contact sheet before the edit: footage from the cards

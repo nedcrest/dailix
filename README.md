@@ -63,7 +63,11 @@ rather than a change everywhere.
    (✓ take, ? think, ✕ junk), note it, mark segments (in and out, a role
    such as *B-roll* or *talk*, a note), flag what needs finding (a meme, a
    sound), and write the day's story.
-5. **Hand over.** An Omnix edit is made from the marking, of a day, the
+5. **Outside material.** Music, sound effects, video and pictures by
+   link (yt-dlp, a program of its own) or dropped on a trip's page, each
+   into its folder with a line in its `LICENSES.md`: where from, the
+   licence and whom to credit, as far as the source says.
+6. **Hand over.** An Omnix edit is made from the marking, of a day, the
    trip or a part (Omnix reads the marking itself too: segments set in
    its bin land in the same file; its bin shows a part alone).
 
@@ -106,6 +110,9 @@ dailix tmp list                TMP's videos by day, and where each went
 dailix tmp file <trip> <files> [--part NAME] [--day D]   filed into a trip and its parts
 dailix tmp archive             TMP's videos into Sources, each checked by hash
 dailix tmp free [--yes]        TMP's archived videos to the trash (checked again)
+dailix fetch <trip> <link> [--kind video|music|sfx|picture] [--from T] [--to T] [--name N]
+                               outside material by link, with its licence line
+dailix take <trip> <files> [--kind K]   files taken in as outside material
 dailix title <project> [name]  a project's name as people say it
 dailix tidy-edits <project>    old loose edits moved into videos/<name>/ (--apply)
 dailix import-legacy <old>      a footage-agent project made into a Dailix one
