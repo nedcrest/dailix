@@ -119,6 +119,27 @@ impl App {
 
     /// The home view's messages, and going to and from it: a project
     /// named, a day opened, an edit made for Omnix.
+    /// To the trips' page: what was open let go, and remembered so the
+    /// next start opens there too.
+    fn go_home(&mut self) {
+        let _ = self.save_typed();
+        self.sorter = None;
+        self.part = None;
+        self.tile_hover = None;
+        self.notice = None;
+        self.pane = pane::Pane::default();
+        self.selected = None;
+        self.outside.close();
+        self.at_home = true;
+        self.trip_open = None;
+        // Closed here, the next start opens here.
+        self.settings.last = None;
+        self.settings.last_clip = None;
+        self.settings.last_trip = None;
+        let _ = self.settings.save();
+        self.refresh_home();
+    }
+
     pub(super) fn on_home(&mut self, message: Message) -> Task<Message> {
         self.let_go_of_cards(&message);
         match message {
@@ -142,24 +163,7 @@ impl App {
             }
             Message::ChooseCancel => self.choosing = None,
             m @ (Message::Name(_) | Message::NameEdit(_) | Message::NameSave) => return self.on_name(m),
-            Message::Home => {
-                let _ = self.save_typed();
-                self.sorter = None;
-                self.part = None;
-                self.tile_hover = None;
-                self.notice = None;
-                self.pane = pane::Pane::default();
-                self.selected = None;
-                self.outside.close();
-                self.at_home = true;
-                self.trip_open = None;
-                // Closed here, the next start opens here.
-                self.settings.last = None;
-                self.settings.last_clip = None;
-                self.settings.last_trip = None;
-                let _ = self.settings.save();
-                self.refresh_home();
-            }
+            Message::Home => self.go_home(),
             Message::OpenTrip(root) => {
                 self.sorter = None;
                 self.part = None;

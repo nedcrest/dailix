@@ -104,6 +104,15 @@ pub fn part_shows(parts: &[dailix_sheet::Part], part: Option<&str>, key: &str) -
 }
 
 impl App {
+    /// The question before part `part` of trip `root` goes: which videos
+    /// only it holds (they may go too), which stay.
+    fn ask_remove_part(&mut self, root: PathBuf, part: String) {
+        let sheet = dailix_sheet::Store::new(dailix_sheet::Layout::new(&root).sheet()).read().ok().and_then(|d| d.sheet().ok()).unwrap_or_default();
+        let keep = self.clips_to_keep(&root);
+        let (gone, kept) = removable(&sheet, &part, |k| keep.contains(k));
+        self.part_removing = Some(Removal { root, part, gone, kept });
+    }
+
     pub(super) fn on_part(&mut self, msg: PartMsg) -> Task<Message> {
         match msg {
             PartMsg::Filter(part) => self.part = part,
@@ -141,12 +150,7 @@ impl App {
                     self.part_op(&root, PartOp::Rename { part, name });
                 }
             }
-            PartMsg::Remove(root, part) => {
-                let sheet = dailix_sheet::Store::new(dailix_sheet::Layout::new(&root).sheet()).read().ok().and_then(|d| d.sheet().ok()).unwrap_or_default();
-                let keep = self.clips_to_keep(&root);
-                let (gone, kept) = removable(&sheet, &part, |k| keep.contains(k));
-                self.part_removing = Some(Removal { root, part, gone, kept });
-            }
+            PartMsg::Remove(root, part) => self.ask_remove_part(root, part),
             PartMsg::RemoveCancel => self.part_removing = None,
             m @ (PartMsg::GroupInto(_) | PartMsg::GroupOut(_) | PartMsg::GroupName(_) | PartMsg::GroupNew | PartMsg::GroupClear) => self.on_group(m),
             PartMsg::RemoveConfirm(videos) => {
