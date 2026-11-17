@@ -21,6 +21,8 @@ pub enum Place {
     Sheet(PathBuf, Option<String>),
     /// The TMP sorter (gap 117).
     Tmp,
+    /// A trip's outside material (gap 100).
+    Outside(PathBuf),
 }
 
 /// One step back from `place`: the sheet to its trip, a trip to the
@@ -29,7 +31,7 @@ pub fn back_from(place: &Place) -> Option<Place> {
     match place {
         Place::Trips => None,
         Place::Trip(_) | Place::Tmp => Some(Place::Trips),
-        Place::Sheet(root, _) => Some(Place::Trip(root.clone())),
+        Place::Sheet(root, _) | Place::Outside(root) => Some(Place::Trip(root.clone())),
     }
 }
 
@@ -58,7 +60,7 @@ pub fn title(place: &Place) -> String {
     match place {
         Place::Trips => "Dailix".to_owned(),
         Place::Tmp => "TMP — Dailix".to_owned(),
-        Place::Trip(root) | Place::Sheet(root, _) => format!("{} — Dailix", dailix_sheet::project::title(root)),
+        Place::Trip(root) | Place::Sheet(root, _) | Place::Outside(root) => format!("{} — Dailix", dailix_sheet::project::title(root)),
     }
 }
 
@@ -70,6 +72,7 @@ impl App {
                 Place::Sheet(p.footage.layout.root.clone(), day)
             }
             (_, true, _) if self.sorter.is_some() => Place::Tmp,
+            (_, true, Some(root)) if self.outside.open => Place::Outside(root.clone()),
             (_, true, Some(root)) => Place::Trip(root.clone()),
             _ => Place::Trips,
         }
@@ -101,6 +104,7 @@ impl App {
             Place::Trips => path.push(here("Dailix".to_owned())),
             Place::Tmp => path.push(link("Trips".into(), Message::Home)).push(sep()).push(here("TMP: sort into trips".to_owned())),
             Place::Trip(root) => path.push(link("Trips".into(), Message::Home)).push(sep()).push(here(dailix_sheet::project::title(root))),
+            Place::Outside(root) => path.push(link("Trips".into(), Message::Home)).push(sep()).push(link(dailix_sheet::project::title(root), Message::Back)).push(sep()).push(here("Outside material".to_owned())),
             Place::Sheet(root, day) => path
                 .push(link("Trips".into(), Message::Home))
                 .push(sep())
@@ -177,6 +181,7 @@ mod tests {
     fn back_goes_up_one_step() {
         let t = PathBuf::from("trip");
         assert_eq!(back_from(&Place::Sheet(t.clone(), Some("2026-08-22".into()))), Some(Place::Trip(t.clone())));
+        assert_eq!(back_from(&Place::Outside(t.clone())), Some(Place::Trip(t.clone())));
         assert_eq!(back_from(&Place::Trip(t)), Some(Place::Trips));
         assert_eq!(back_from(&Place::Trips), None);
     }

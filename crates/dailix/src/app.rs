@@ -596,7 +596,7 @@ impl App {
         // A fetch's share in the bar, redrawn while it runs; files dropped
         // on a trip's page, taken in.
         let keys = if self.outside.busy() { iced::Subscription::batch([keys, iced::window::frames().map(|_| Message::Outside(outside_view::OutsideMsg::Tick))]) } else { keys };
-        let keys = if matches!(self.place(), bar::Place::Trip(_)) {
+        let keys = if matches!(self.place(), bar::Place::Outside(_)) {
             let drops = iced::event::listen_with(|e, _, _| match e {
                 iced::Event::Window(iced::window::Event::FileDropped(path)) => Some(Message::Outside(outside_view::OutsideMsg::Dropped(path))),
                 _ => None,

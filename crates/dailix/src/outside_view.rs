@@ -1,14 +1,14 @@
-//! Outside material on a trip's page (Omnix gap 100): each kind's folder
-//! (its files, licence lines left to check, shown in the file manager),
-//! a link to fetch (its kind, a span, a name), and files dropped on the
-//! page taken in. The work is `fetch.rs`'s, on a thread; how far a fetch
-//! is shows in the top bar.
+//! Outside material (Omnix gap 100): on a trip's page a button saying
+//! what can come in, opening a view of its own (the user, 2026-11-17):
+//! a link to fetch (its kind, a span, a name), a place to drop files,
+//! and each kind's files with their licence lines. The work is
+//! `fetch.rs`'s, on a thread; how far a fetch is shows in the top bar.
 
 use super::{App, Message, blocking, tip};
 use crate::fetch::{self, Kind};
 use crate::library::Trip;
 use crate::ui;
-use iced::widget::{column, pick_list, row, text, text_input, tooltip};
+use iced::widget::{button, column, container, row, scrollable, space, text, text_input, tooltip};
 use iced::{Alignment, Element, Length, Task};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -16,6 +16,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 #[derive(Debug, Clone)]
 pub enum OutsideMsg {
+    /// The view opened from the trip's page (`Back` leaves it).
+    Open,
     Url(String),
     Kind(Kind),
     From(String),
@@ -23,18 +25,12 @@ pub enum OutsideMsg {
     Name(String),
     /// The link fetched into the trip.
     Fetch(PathBuf),
-    /// Files dropped on the window, a trip's page open: taken in.
+    /// A file dropped on the window, the view open: taken in.
     Dropped(PathBuf),
     /// A fetch or a take done: the files made, or why not.
     Done(Result<Vec<PathBuf>, String>),
     /// A screen frame while a fetch runs: the bar's share redrawn.
     Tick,
-}
-
-impl std::fmt::Display for Kind {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.name())
-    }
 }
 
 /// The fetch form as typed, and the fetch under way.
@@ -48,9 +44,11 @@ pub struct Outside {
     /// How far the running fetch is (an f64's bits, 0 to 1), written by
     /// its thread; none when nothing runs.
     running: Option<Arc<AtomicU64>>,
-    /// The trip folders' counts, read when its page opens and after each
-    /// fetch.
+    /// The trip's folders and their files, read when its page opens and
+    /// after each fetch.
     pub(super) shelves: Vec<fetch::Shelf>,
+    /// The view is open (over the trip's page).
+    pub(super) open: bool,
 }
 
 impl Outside {
@@ -74,6 +72,10 @@ impl App {
     pub(super) fn on_outside(&mut self, msg: OutsideMsg) -> Task<Message> {
         let o = &mut self.outside;
         match msg {
+            OutsideMsg::Open => {
+                o.open = true;
+                self.read_shelves();
+            }
             OutsideMsg::Url(s) => o.url = s,
             OutsideMsg::Kind(k) => o.kind = Some(k),
             OutsideMsg::From(s) => o.from = s,
@@ -135,33 +137,93 @@ impl App {
         self.outside.shelves = self.trip_open.as_deref().map(fetch::shelves).unwrap_or_default();
     }
 
-    /// The trip page's section: each kind's folder, then the fetch form.
-    pub(super) fn trip_outside<'a>(&'a self, trip: &'a Trip) -> Element<'a, Message> {
-        let o = &self.outside;
-        let files: usize = o.shelves.iter().map(|s| s.files).sum();
-        let mut section = column![self.fold_head("Outside material", files)].spacing(6);
-        if self.trip_folded.contains("Outside material") {
-            return section.into();
+    /// The trip page's way in: a wide button saying what can come in, how
+    /// many files there are and how many licences are left to check.
+    pub(super) fn outside_button<'a>(&'a self) -> Element<'a, Message> {
+        let shelves = &self.outside.shelves;
+        let files: usize = shelves.iter().map(|s| s.entries.len()).sum();
+        let check: usize = shelves.iter().map(fetch::Shelf::to_check).sum();
+        let mut facts = format!("{} in the trip", crate::library::count(files, "file"));
+        if check > 0 {
+            facts.push_str(&format!(" · ⚠ {check} licence{} to check", if check == 1 { "" } else { "s" }));
         }
-        let shelf = |s: &fetch::Shelf| -> Element<'a, Message> {
-            let check = if s.to_check > 0 { format!(" · ⚠ {} to check", s.to_check) } else { String::new() };
-            let label = ui::small(format!("{} · {}{check}", s.kind.name(), s.files), ui::Kind::Quiet).on_press(Message::ShowFolder(trip.root.join(s.kind.folder())));
-            tip(label, text("Show the folder: its LICENSES.md says where each file came from"), tooltip::Position::Bottom)
-        };
-        section = section.push(row(o.shelves.iter().map(shelf)).spacing(8));
-        let field = |hint: &'static str, value: &'a str, on: fn(String) -> OutsideMsg, w: f32| text_input(hint, value).size(13).width(w).on_input(move |s| Message::Outside(on(s)));
+        let body = row![
+            text("⇣").size(30),
+            column![
+                text("Outside material").size(17),
+                text("Music, sound effects, video and pictures you didn't film: by link (YouTube and others) or dropped in, each with its licence noted").size(13),
+                text(facts).size(12).style(if check > 0 { text::warning } else { text::secondary }),
+            ]
+            .spacing(3),
+            space().width(Length::Fill),
+            text("›").size(26),
+        ]
+        .spacing(14)
+        .align_y(Alignment::Center);
+        button(body).padding([12, 16]).width(Length::Fill).style(way_in).on_press(Message::Outside(OutsideMsg::Open)).into()
+    }
+
+    /// The view: the link form, the drop place, each kind's files.
+    pub(super) fn outside_page<'a>(&'a self, trip: &'a Trip) -> Element<'a, Message> {
+        let o = &self.outside;
+        let kind = o.kind.unwrap_or(Kind::Video);
+        let kinds = row([Kind::Video, Kind::Music, Kind::Sfx, Kind::Picture].map(|k| ui::act(k.name(), if k == kind { ui::Kind::Primary } else { ui::Kind::Secondary }).on_press(Message::Outside(OutsideMsg::Kind(k))).into())).spacing(4);
+        let field = |hint: &'static str, value: &'a str, on: fn(String) -> OutsideMsg| text_input(hint, value).size(15).padding(8).on_input(move |s| Message::Outside(on(s)));
         let ready = !o.busy() && !o.url.trim().is_empty();
         let go = ui::act(if o.busy() { "Fetching…" } else { "Fetch" }, ui::Kind::Primary).on_press_maybe(ready.then(|| Message::Outside(OutsideMsg::Fetch(trip.root.clone()))));
-        let form = row![
-            field("a link: a video, a song, a sound, a picture", &o.url, OutsideMsg::Url, 360.0),
-            pick_list([Kind::Video, Kind::Music, Kind::Sfx, Kind::Picture], Some(o.kind.unwrap_or(Kind::Video)), |k| Message::Outside(OutsideMsg::Kind(k))).text_size(13),
-            tip(field("from", &o.from, OutsideMsg::From, 64.0), text("Only from here (0:12); empty: the start"), tooltip::Position::Bottom),
-            tip(field("to", &o.to, OutsideMsg::To, 64.0), text("Only to here; empty: the end"), tooltip::Position::Bottom),
-            tip(field("name", &o.name, OutsideMsg::Name, 140.0), text("The file's name; empty: the source's title"), tooltip::Position::Bottom),
-            tip(go, text("Into the trip's folder for its kind, with a line in its LICENSES.md; or drop files on this page"), tooltip::Position::Bottom),
+        let link = column![
+            text("By link").size(17),
+            field("a link to a video, a song, a sound or a picture", &o.url, OutsideMsg::Url).on_submit_maybe(ready.then(|| Message::Outside(OutsideMsg::Fetch(trip.root.clone())))),
+            row![
+                kinds,
+                space().width(12),
+                tip(field("from", &o.from, OutsideMsg::From).width(80), text("Only from here (0:12); empty: the start"), tooltip::Position::Bottom),
+                tip(field("to", &o.to, OutsideMsg::To).width(80), text("Only to here; empty: the end"), tooltip::Position::Bottom),
+                tip(field("name", &o.name, OutsideMsg::Name).width(180), text("The file's name; empty: the source's title"), tooltip::Position::Bottom),
+                space().width(Length::Fill),
+                go,
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
         ]
-        .spacing(8)
-        .align_y(Alignment::Center);
-        section.push(form).width(Length::Fill).into()
+        .spacing(10);
+        let drop = container(column![text("Or drop files here").size(17), text("Videos, songs, sounds and pictures from the file manager: each into its folder, pictures as PNG, a sound up to 30 s as a sound effect").size(13).style(text::secondary)].spacing(4).align_x(Alignment::Center))
+            .width(Length::Fill)
+            .padding(28)
+            .align_x(Alignment::Center)
+            .style(drop_zone);
+        let shelves = row(o.shelves.iter().map(|s| shelf(&trip.root, s))).spacing(14);
+        column![link, drop, shelves].spacing(22).max_width(1200).into()
     }
+}
+
+/// The way in: a card as the page's others, its frame in the accent so
+/// it reads as a door; lighter under the pointer.
+fn way_in(theme: &iced::Theme, status: button::Status) -> button::Style {
+    let p = theme.extended_palette();
+    let bg = if matches!(status, button::Status::Hovered | button::Status::Pressed) { p.background.strong.color } else { p.background.weak.color };
+    button::Style { background: Some(bg.into()), text_color: p.background.base.text, border: iced::Border { color: p.primary.base.color, width: 1.5, radius: 10.0.into() }, ..Default::default() }
+}
+
+/// The drop place: a dashed-looking frame, as file drops are shown.
+fn drop_zone(theme: &iced::Theme) -> container::Style {
+    let p = theme.extended_palette();
+    container::Style { border: iced::Border { color: p.background.strong.color, width: 2.0, radius: 10.0.into() }, background: Some(p.background.weak.color.scale_alpha(0.3).into()), ..Default::default() }
+}
+
+/// One kind's column: its heading (a click shows the folder), then each
+/// file with its licence and whom to credit, or that they're to check.
+fn shelf<'a>(root: &std::path::Path, s: &'a fetch::Shelf) -> Element<'a, Message> {
+    let check = if s.to_check() > 0 { format!(" · ⚠ {}", s.to_check()) } else { String::new() };
+    let head = tip(ui::small(format!("{} · {}{check}", s.kind.name(), s.entries.len()), ui::Kind::Quiet).on_press(Message::ShowFolder(root.join(s.kind.folder()))), text("Show the folder; fill in its LICENSES.md by hand"), tooltip::Position::Bottom);
+    let entry = |e: &'a fetch::Entry| -> Element<'a, Message> {
+        let terms = match (&e.licence, &e.credit) {
+            (Some(l), Some(c)) => format!("{l} · {c}"),
+            (Some(l), None) => format!("{l} · ⚠ credit to check"),
+            (None, _) => "⚠ licence to check".to_owned(),
+        };
+        column![text(e.file.as_str()).size(13), text(terms).size(11).style(if e.to_check() { text::warning } else { text::secondary })].spacing(1).into()
+    };
+    let list: Element<'a, Message> = if s.entries.is_empty() { text("none yet").size(12).style(text::secondary).into() } else { scrollable(column(s.entries.iter().map(entry)).spacing(8)).height(Length::Shrink).into() };
+    column![head, list].spacing(8).width(Length::FillPortion(1)).into()
 }

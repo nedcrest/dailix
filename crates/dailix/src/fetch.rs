@@ -279,25 +279,62 @@ pub fn fetch(trip: &Path, req: &Request, mut on_progress: impl FnMut(f64)) -> Re
     Ok(got.into_iter().map(|g| g.file).collect())
 }
 
-/// One kind's folder in a trip, as its page shows it: how many files,
-/// and how many of their licence lines still say «to check».
+/// A file in one of a trip's outside folders, with what its licence line
+/// says (none where it says to check, or has no line).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Entry {
+    pub file: String,
+    pub from: Option<String>,
+    pub licence: Option<String>,
+    pub credit: Option<String>,
+}
+
+impl Entry {
+    /// Its licence or whom to credit still unknown.
+    pub fn to_check(&self) -> bool {
+        self.licence.is_none() || self.credit.is_none()
+    }
+}
+
+/// The licence lines of a `LICENSES.md`: file, from, licence, credit; a
+/// cell starting «⚠» (to check, in any language) is none.
+pub fn licence_lines(text: &str) -> Vec<Entry> {
+    let known = |c: &str| (!c.is_empty() && !c.starts_with('⚠')).then(|| c.to_owned());
+    text.lines()
+        .filter_map(|l| {
+            let cells: Vec<&str> = l.trim().strip_prefix('|')?.split('|').map(str::trim).collect();
+            let file = cells.first()?.strip_prefix('`')?.strip_suffix('`')?;
+            Some(Entry { file: file.to_owned(), from: cells.get(1).and_then(|c| known(c)), licence: cells.get(2).and_then(|c| known(c)), credit: cells.get(3).and_then(|c| known(c)) })
+        })
+        .collect()
+}
+
+/// One kind's folder in a trip: its files, by name, each with its
+/// licence line (the last one for it, if written twice).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Shelf {
     pub kind: Kind,
-    pub files: usize,
-    pub to_check: usize,
+    pub entries: Vec<Entry>,
 }
 
-/// Each kind's folder in `trip`: its files (not its LICENSES.md) and its
-/// lines left to check.
+impl Shelf {
+    pub fn to_check(&self) -> usize {
+        self.entries.iter().filter(|e| e.to_check()).count()
+    }
+}
+
+/// Each kind's folder in `trip`, its files (not its LICENSES.md) with
+/// their licence lines.
 pub fn shelves(trip: &Path) -> Vec<Shelf> {
     [Kind::Video, Kind::Music, Kind::Sfx, Kind::Picture]
         .into_iter()
         .map(|kind| {
             let dir = trip.join(kind.folder());
-            let files = std::fs::read_dir(&dir).map_or(0, |r| r.flatten().filter(|e| e.path().is_file() && e.file_name() != layout::LICENSES).count());
-            let to_check = std::fs::read_to_string(dir.join(layout::LICENSES)).map_or(0, |t| t.lines().filter(|l| l.starts_with("| `") && l.contains("⚠ to check")).count());
-            Shelf { kind, files, to_check }
+            let lines = std::fs::read_to_string(dir.join(layout::LICENSES)).map(|t| licence_lines(&t)).unwrap_or_default();
+            let mut names: Vec<String> = std::fs::read_dir(&dir).map_or_else(|_| Vec::new(), |r| r.flatten().filter(|e| e.path().is_file() && e.file_name() != layout::LICENSES).map(|e| e.file_name().to_string_lossy().into_owned()).collect());
+            names.sort();
+            let entries = names.into_iter().map(|file| lines.iter().rev().find(|l| l.file == file).cloned().unwrap_or(Entry { file, from: None, licence: None, credit: None })).collect();
+            Shelf { kind, entries }
         })
         .collect()
 }
@@ -362,6 +399,15 @@ mod tests {
     }
 
     #[test]
+    fn licence_lines_are_read_back_with_what_is_left_to_check() {
+        let text = "# Music\n\n| file | source | licence | credit |\n|------|--------|---------|--------|\n| `song.flac` | https://x (2030-05-01) | CC BY 4.0 | Some One |\n| `old.wav` | https://y | ⚠ уточнити | ⚠ уточнити | 2026-08-01 |\n";
+        let lines = licence_lines(text);
+        assert_eq!(lines.len(), 2, "the heading rows aren't files");
+        assert_eq!((lines[0].licence.as_deref(), lines[0].credit.as_deref(), lines[0].to_check()), (Some("CC BY 4.0"), Some("Some One"), false));
+        assert!(lines[1].to_check() && lines[1].from.as_deref() == Some("https://y"));
+    }
+
+    #[test]
     fn a_dropped_file_is_copied_in_never_over_another_with_its_licence_line() {
         let trip = std::env::temp_dir().join(format!("dailix-fetch-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&trip);
@@ -376,7 +422,8 @@ mod tests {
         assert!(notes.starts_with("# Sound effects") && notes.contains("| `ding-dong-2.wav` | dropped in: Ding Dong.wav ("), "{notes}");
         assert!(!notes.contains(&trip.to_string_lossy().into_owned()), "no path of this computer");
         let sfx = shelves(&trip).into_iter().find(|s| s.kind == Kind::Sfx).unwrap();
-        assert_eq!((sfx.files, sfx.to_check), (2, 2));
+        assert_eq!((sfx.entries.len(), sfx.to_check()), (2, 2));
+        assert_eq!(sfx.entries[0].from.as_deref().map(|f| f.starts_with("dropped in: Ding Dong.wav")), Some(true));
         std::fs::remove_dir_all(&trip).unwrap();
     }
 

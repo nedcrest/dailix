@@ -150,6 +150,7 @@ impl App {
                 self.notice = None;
                 self.pane = pane::Pane::default();
                 self.selected = None;
+                self.outside.open = false;
                 self.at_home = true;
                 self.trip_open = None;
                 // Closed here, the next start opens here.
@@ -423,6 +424,7 @@ impl App {
         let about = dailix_sheet::project::about(&root);
         self.about = (about.description, about.tags.join(", "));
         self.trip_open = Some(root);
+        self.outside.open = false;
         self.read_shelves();
     }
 
@@ -481,6 +483,7 @@ impl App {
             None => {}
         }
         match self.trip_open.as_ref().and_then(|r| self.trips.iter().find(|t| &t.root == r)) {
+            Some(trip) if self.outside.open => page = page.push(self.outside_page(trip)),
             Some(trip) => page = page.push(self.trip_page(trip)),
             None => {
                 // A trip needs the projects place: none yet, the first run's
@@ -646,7 +649,7 @@ impl App {
             edits = edits.push(iced::widget::row(trip.edits.iter().map(|e| column![self.edit_card(e, ""), more(e)].spacing(2).width(EDIT_CARD).into())).spacing(14).wrap().vertical_spacing(14));
         }
         let cards = (!self.trip_folded.contains("Days")).then(|| iced::widget::row(trip.days.iter().map(|d| self.day_card(trip, d))).spacing(10).wrap().vertical_spacing(10));
-        column![head, about, edits, self.trip_parts(trip), self.trip_outside(trip), self.fold_head("Days", trip.days.len())].push(cards).spacing(12).into()
+        column![head, about, edits, self.outside_button(), self.trip_parts(trip), self.fold_head("Days", trip.days.len())].push(cards).spacing(12).into()
     }
 
     /// A section's heading on a trip's page: a click folds it away or back
