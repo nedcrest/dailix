@@ -21,18 +21,24 @@ pub enum Kind {
     Music,
     Sfx,
     Picture,
+    /// A video of stingers (Omnix gap 25d): into Omnix's stingers' folder,
+    /// shared by every trip, to be cut into transitions there.
+    StingerPack,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 4] = [Kind::Video, Kind::Music, Kind::Sfx, Kind::Picture];
+    pub const ALL: [Kind; 5] = [Kind::Video, Kind::Music, Kind::Sfx, Kind::Picture, Kind::StingerPack];
 
-    /// Its folder in a trip.
-    pub fn folder(self) -> &'static str {
+    /// Its folder for trip `trip`: the trip's own for its kind, or the
+    /// shared stingers' folder (within the trip only if there's no
+    /// configuration folder to hold it).
+    pub fn dir(self, trip: &Path) -> PathBuf {
         match self {
-            Kind::Video => layout::EXTERNAL,
-            Kind::Music => layout::MUSIC,
-            Kind::Sfx => layout::SFX,
-            Kind::Picture => layout::PICTURES,
+            Kind::Video => trip.join(layout::EXTERNAL),
+            Kind::Music => trip.join(layout::MUSIC),
+            Kind::Sfx => trip.join(layout::SFX),
+            Kind::Picture => trip.join(layout::PICTURES),
+            Kind::StingerPack => omnix::stinger::packs().unwrap_or_else(|| trip.join(layout::EXTERNAL).join("stingers")),
         }
     }
 
@@ -42,6 +48,7 @@ impl Kind {
             Kind::Music => "Music",
             Kind::Sfx => "Sound effect",
             Kind::Picture => "Picture",
+            Kind::StingerPack => "Stinger pack",
         }
     }
 }
@@ -74,6 +81,16 @@ const ALSO_PICTURES: &[&str] = &["gif"];
 /// none of them (the window's drop and `dailix take` alike).
 pub fn kind_of_file(path: &Path) -> Res<Kind> {
     kind_of(path, omnix::sound::duration(path).ok()).ok_or(format!("{}: not a video, sound or picture", path.file_name().unwrap_or_default().to_string_lossy()))
+}
+
+/// What a dropped file is taken in as, the form's kind `chosen` in mind:
+/// a video with «Stinger pack» chosen is a pack; else as it is
+/// (`kind_of`, a sound by its `duration`).
+pub fn kind_for_drop(path: &Path, chosen: Kind, duration: Option<f64>) -> Option<Kind> {
+    match kind_of(path, duration)? {
+        Kind::Video if chosen == Kind::StingerPack => Some(Kind::StingerPack),
+        k => Some(k),
+    }
 }
 
 /// A time as people type it: `12`, `12.5`, `0:12`, `1:02:03`; seconds.
@@ -180,8 +197,12 @@ pub fn progress(line: &str) -> Option<f64> {
 /// the trip's folders were made before it had one.
 fn note_licences(trip: &Path, dir: &Path, rows: &[String]) -> Res<()> {
     let file = dir.join(layout::LICENSES);
-    if !file.exists() {
+    if !file.exists() && dir.starts_with(trip) {
         dailix_sheet::Layout::new(trip).create().map_err(|e| format!("{}: {e}", trip.display()))?;
+    }
+    // The shared stingers' folder heads its own.
+    if !file.exists() {
+        std::fs::write(&file, layout::licences_header("Stinger packs")).map_err(|e| format!("{}: {e}", file.display()))?;
     }
     let mut f = std::fs::OpenOptions::new().create(true).append(true).open(&file).map_err(|e| format!("{}: {e}", file.display()))?;
     f.write_all(rows.concat().as_bytes()).map_err(|e| format!("{}: {e}", file.display()))
@@ -231,7 +252,7 @@ fn picture_to_png(from: &str, out: &Path) -> Res<()> {
 /// PNG) under a free name, and a licence line for it saying only its
 /// file's name (never where on this computer it was). The new file.
 pub fn take(trip: &Path, src: &Path, kind: Kind) -> Res<PathBuf> {
-    let dir = trip.join(kind.folder());
+    let dir = kind.dir(trip);
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let ext = src.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
     let stem = plain_stem(src, kind.name());
@@ -265,7 +286,7 @@ fn name_of(p: &Path) -> String {
 /// the files made, each with its licence line. A picture's link is read
 /// by ffmpeg; the rest by yt-dlp.
 pub fn fetch(trip: &Path, req: &Request, mut on_progress: impl FnMut(f64)) -> Res<Vec<PathBuf>> {
-    let dir = trip.join(req.kind.folder());
+    let dir = req.kind.dir(trip);
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     if req.kind == Kind::Picture {
         let named = req.name.as_deref().map(dailix_sheet::project::slug).filter(|s| !s.is_empty());
@@ -321,6 +342,7 @@ pub fn fetch(trip: &Path, req: &Request, mut on_progress: impl FnMut(f64)) -> Re
 pub fn kind_in(folder: Kind, path: &Path) -> Kind {
     match kind_of(path, None) {
         Some(Kind::Music | Kind::Sfx) if matches!(folder, Kind::Music | Kind::Sfx) => folder,
+        Some(Kind::Video) if folder == Kind::StingerPack => folder,
         Some(k) => k,
         None => folder,
     }
@@ -346,7 +368,7 @@ impl Shelf {
 pub fn shelves(trip: &Path) -> Vec<Shelf> {
     let mut shelves: Vec<Shelf> = Kind::ALL.map(|kind| Shelf { kind, entries: Vec::new() }).to_vec();
     for folder in Kind::ALL {
-        let dir = trip.join(folder.folder());
+        let dir = folder.dir(trip);
         let lines = std::fs::read_to_string(dir.join(layout::LICENSES)).map(|t| licence_lines(&t)).unwrap_or_default();
         for path in std::fs::read_dir(&dir).map_or_else(|_| Vec::new(), |r| r.flatten().map(|e| e.path()).filter(|p| p.is_file() && p.file_name().is_some_and(|n| n != layout::LICENSES)).collect()) {
             let file = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
@@ -416,6 +438,14 @@ mod tests {
         assert_eq!(printed("[download] Destination: a.mp4"), None);
         assert!(progress("[download]  45.3% of   10.00MiB at  2.00MiB/s ETA 00:03").is_some_and(|p| (p - 0.453).abs() < 1e-9));
         assert_eq!(progress("[download] Destination: a.mp4"), None);
+    }
+
+    #[test]
+    fn a_dropped_video_is_a_stinger_pack_when_that_is_chosen() {
+        assert_eq!(kind_for_drop(Path::new("leaks.mp4"), Kind::StingerPack, None), Some(Kind::StingerPack));
+        assert_eq!(kind_for_drop(Path::new("leaks.mp4"), Kind::Music, None), Some(Kind::Video));
+        assert_eq!(kind_for_drop(Path::new("whoosh.wav"), Kind::StingerPack, Some(2.0)), Some(Kind::Sfx));
+        assert_eq!(kind_in(Kind::StingerPack, Path::new("leaks.mp4")), Kind::StingerPack);
     }
 
     #[test]

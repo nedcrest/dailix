@@ -36,6 +36,9 @@ pub enum OutsideMsg {
     Taken(Result<Vec<PathBuf>, String>),
     /// A screen frame while a fetch runs or the player plays.
     Tick,
+    /// A stinger pack opened in Omnix to cut stingers from (gap 25d),
+    /// with the trip's edit to try them on.
+    CutInOmnix(PathBuf),
     /// A file picked in its column: shown in the player (none: closed).
     Show(Option<PathBuf>),
     /// It read, off the UI thread.
@@ -148,6 +151,13 @@ impl App {
             },
             m @ (OutsideMsg::Show(_) | OutsideMsg::Got(..) | OutsideMsg::Toggle | OutsideMsg::Scrub(_) | OutsideMsg::ScrubDone) => return self.on_outside_player(m),
             OutsideMsg::Fetch(trip) => return self.start_fetch(trip),
+            OutsideMsg::CutInOmnix(pack) => {
+                let edit = self.trip_open.as_ref().and_then(|r| self.trips.iter().find(|t| &t.root == r)).and_then(|t| t.edits.first().cloned());
+                match omnix::sibling::cut_stingers_in_omnix(&pack, edit.as_deref()) {
+                    Ok(()) => self.notice = Some(format!("{} opened in Omnix: its Stingers tab cuts it", pack.file_name().unwrap_or_default().to_string_lossy())),
+                    Err(e) => self.error = Some(e),
+                }
+            }
             OutsideMsg::Dropped(file) => return self.take_dropped(file),
             OutsideMsg::Fetched(result) => {
                 o.running = None;
@@ -246,9 +256,10 @@ impl App {
     /// ending (`fetch::kind_of`); anything else said and left.
     fn take_dropped(&mut self, file: PathBuf) -> Task<Message> {
         let Some(trip) = self.trip_open.clone() else { return Task::none() };
+        let chosen = self.outside.kind.unwrap_or(Kind::Video);
         Task::perform(
             blocking(move || {
-                let kind = fetch::kind_of_file(&file)?;
+                let kind = fetch::kind_for_drop(&file, chosen, omnix::sound::duration(&file).ok()).ok_or(format!("{}: not a video, sound or picture", file.file_name().unwrap_or_default().to_string_lossy()))?;
                 fetch::take(&trip, &file, kind).map(|f| vec![f])
             }),
             |r| Message::Outside(OutsideMsg::Taken(r)),
@@ -310,7 +321,7 @@ impl App {
             .vertical_spacing(8),
         ]
         .spacing(10);
-        let drop = container(column![text("Or drop files here").size(17), text("Videos, songs, sounds and pictures from the file manager: each into its folder, pictures as PNG, a sound up to 30 s as a sound effect").size(13).style(text::secondary)].spacing(4).align_x(Alignment::Center))
+        let drop = container(column![text("Or drop files here").size(17), text("Videos, songs, sounds and pictures from the file manager: each into its folder, pictures as PNG, a sound up to 30 s as a sound effect; a video with «Stinger pack» chosen above, into the stingers' folder").size(13).style(text::secondary)].spacing(4).align_x(Alignment::Center))
             .width(Length::Fill)
             .padding(28)
             .align_x(Alignment::Center)
@@ -329,7 +340,10 @@ impl App {
         let to = |m: OutsideMsg| Message::Outside(m);
         let controls = || super::player_ui::Controls { toggle: to(OutsideMsg::Toggle), scrub: |t| Message::Outside(OutsideMsg::Scrub(t)), done: to(OutsideMsg::ScrubDone) };
         let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
-        let head = row![text(name).size(15), space().width(Length::Fill), ui::small("✕", ui::Kind::Quiet).on_press(to(OutsideMsg::Show(None)))].align_y(Alignment::Center);
+        // A stinger pack: cut into transitions in Omnix.
+        let pack = Kind::StingerPack.dir(self.trip_open.as_deref().unwrap_or(std::path::Path::new(""))).join("");
+        let cut = path.starts_with(&pack).then(|| tip(ui::small("→ Cut in Omnix", ui::Kind::Primary).on_press(to(OutsideMsg::CutInOmnix(path.to_path_buf()))), text("Its stingers cut into transitions there, tried on the trip's edit"), tooltip::Position::Bottom));
+        let head = row![text(name).size(15), space().width(Length::Fill)].push(cut).push(ui::small("✕", ui::Kind::Quiet).on_press(to(OutsideMsg::Show(None)))).spacing(8).align_y(Alignment::Center);
         let body: Element<'a, Message> = match &self.outside.preview {
             Preview::Video(v) => super::player_ui::video(v, 300.0, controls()),
             Preview::Sound(snd, _) => super::player_ui::sound(snd, 140.0, 520.0, controls()),
@@ -366,7 +380,7 @@ fn drop_zone(theme: &iced::Theme) -> container::Style {
 /// file with its licence and whom to credit, or that they're to check.
 fn shelf<'a>(root: &std::path::Path, s: &'a fetch::Shelf, shown: Option<&std::path::Path>) -> Element<'a, Message> {
     let check = if s.to_check() > 0 { format!(" · ⚠ {}", s.to_check()) } else { String::new() };
-    let head = tip(ui::small(format!("{} · {}{check}", s.kind.name(), s.entries.len()), ui::Kind::Quiet).on_press(Message::ShowFolder(root.join(s.kind.folder()))), text("Show the folder; fill in its LICENSES.md by hand"), tooltip::Position::Bottom);
+    let head = tip(ui::small(format!("{} · {}{check}", s.kind.name(), s.entries.len()), ui::Kind::Quiet).on_press(Message::ShowFolder(s.kind.dir(root))), text("Show the folder; fill in its LICENSES.md by hand"), tooltip::Position::Bottom);
     let entry = |e: &'a fetch::Entry| -> Element<'a, Message> {
         let terms = match (&e.licence, &e.credit) {
             (Some(l), Some(c)) => format!("{l} · {c}"),

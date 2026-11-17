@@ -436,7 +436,7 @@ fn fetch_cmd(cmd: Command) -> Result<(), Box<dyn std::error::Error>> {
             for f in fetch::fetch(&trip, &req, |_| {})? {
                 println!("{}", f.strip_prefix(&trip).unwrap_or(&f).display());
             }
-            println!("Its licence: check the line in {}", std::path::Path::new(kind.folder()).join(dailix_sheet::layout::LICENSES).display());
+            println!("Its licence: check the line in {}", kind.dir(&trip).join(dailix_sheet::layout::LICENSES).display());
             Ok(())
         }
         Command::Take { trip, files, kind } => {
