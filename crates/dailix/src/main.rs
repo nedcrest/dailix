@@ -432,8 +432,8 @@ fn fetch_cmd(cmd: Command) -> Result<(), Box<dyn std::error::Error>> {
     match cmd {
         Command::Fetch { trip, url, kind, from, to, name } => {
             in_trip(&trip)?;
-            let time = |t: Option<String>| t.map(|t| fetch::seconds(&t).ok_or(format!("not a time: {t}"))).transpose();
-            let req = fetch::Request { url, kind, span: (time(from)?, time(to)?), name };
+            // Checked as the window checks it: a web link, times in order.
+            let req = fetch::Request::typed(&url, kind, (from.as_deref().unwrap_or(""), to.as_deref().unwrap_or("")), name.as_deref().unwrap_or(""))?;
             for f in fetch::fetch(&trip, &req, |_| {})? {
                 println!("{}", f.strip_prefix(&trip).unwrap_or(&f).display());
             }

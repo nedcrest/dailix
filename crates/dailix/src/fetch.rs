@@ -115,7 +115,9 @@ const PRINTED: &str = "after_move:DAILIX\t%(filepath)s\t%(license)s\t%(uploader)
 pub fn ytdlp_args(req: &Request, dir: &Path, js: Option<&str>) -> Vec<String> {
     let name = req.name.as_deref().map(dailix_sheet::project::slug).filter(|s| !s.is_empty()).unwrap_or_else(|| "%(title).60B".to_owned());
     let mut args: Vec<String> = ["--no-playlist", "--restrict-filenames", "--no-overwrites", "--newline", "--progress"].map(str::to_owned).to_vec();
-    args.extend(["-o".to_owned(), dir.join(format!("{name}.%(ext)s")).to_string_lossy().into_owned()]);
+    // The folder apart from the template (audit: a parent folder with
+    // «%(…)» in its name was read as one), and a stalled link gives up.
+    args.extend(["-P".to_owned(), dir.to_string_lossy().into_owned(), "-o".to_owned(), format!("{name}.%(ext)s"), "--socket-timeout".to_owned(), "30".to_owned()]);
     args.extend(["--print".to_owned(), PRINTED.to_owned()]);
     // YouTube needs a JavaScript runtime; yt-dlp only looks for deno.
     if let Some(js) = js {
@@ -131,7 +133,9 @@ pub fn ytdlp_args(req: &Request, dir: &Path, js: Option<&str>) -> Vec<String> {
         let to = to.map_or_else(|| "inf".to_owned(), |t| format!("{t}"));
         args.extend(["--download-sections".to_owned(), format!("*{}-{to}", from.unwrap_or(0.0)), "--force-keyframes-at-cuts".to_owned()]);
     }
-    args.push(req.url.clone());
+    // After «--» the link is only a link, never an option (audit: a URL
+    // starting with «-» from a script became one).
+    args.extend(["--".to_owned(), req.url.clone()]);
     args
 }
 
@@ -162,7 +166,7 @@ pub fn progress(line: &str) -> Option<f64> {
 /// A licence line for `file`: from where (and when), its licence and
 /// whom to credit, each «to check» where unknown.
 pub fn licence_row(file: &str, from: &str, licence: Option<&str>, by: Option<&str>, date: &str) -> String {
-    let cell = |s: &str| s.replace('|', "/").replace('\n', " ");
+    let cell = |s: &str| s.chars().map(|c| if c == '|' { '/' } else if c.is_control() { ' ' } else { c }).collect::<String>();
     let check = "⚠ to check";
     format!("| `{}` | {} ({date}) | {} | {} |\n", cell(file), cell(from), licence.map_or(check.to_owned(), cell), by.map_or(check.to_owned(), cell))
 }
@@ -178,12 +182,19 @@ fn note_licences(trip: &Path, dir: &Path, rows: &[String]) -> Res<()> {
     f.write_all(rows.concat().as_bytes()).map_err(|e| format!("{}: {e}", file.display()))
 }
 
-/// A name in `dir` no file has: `stem.ext`, else `stem-2.ext`, `-3`…
-pub fn free_name(dir: &Path, stem: &str, ext: &str) -> PathBuf {
-    (1..)
-        .map(|n| dir.join(if n == 1 { format!("{stem}.{ext}") } else { format!("{stem}-{n}.{ext}") }))
-        .find(|p| !p.exists())
-        .expect("some name is free")
+/// A name in `dir` no file has, `stem.ext`, else `stem-2.ext`, `-3`…,
+/// made at once as an empty file so no other taking gets it (audit: two
+/// dropped `x.wav` picked one name and one overwrote the other).
+pub fn reserve(dir: &Path, stem: &str, ext: &str) -> Res<(PathBuf, std::fs::File)> {
+    for n in 1.. {
+        let p = dir.join(if n == 1 { format!("{stem}.{ext}") } else { format!("{stem}-{n}.{ext}") });
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&p) {
+            Ok(f) => return Ok((p, f)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("{}: {e}", p.display())),
+        }
+    }
+    unreachable!("some name is free")
 }
 
 /// A file's name made plain for the folder (`slug`), else `fallback`.
@@ -196,11 +207,16 @@ fn today() -> String {
     chrono::Local::now().format("%Y-%m-%d").to_string()
 }
 
-/// A picture read by ffmpeg (a file or a link) written as PNG to `out`;
-/// nothing left behind if it fails.
+/// A picture read by ffmpeg (a file or a link) written as PNG over `out`
+/// (reserved, empty); nothing left behind if it fails. A link that
+/// stalls gives up after 30 s.
 fn picture_to_png(from: &str, out: &Path) -> Res<()> {
     let mut cmd = omnix::sound::tool("ffmpeg");
-    cmd.args(["-nostdin", "-n", "-loglevel", "error", "-i", from, "-frames:v", "1", "-update", "1"]).arg(out);
+    cmd.args(["-nostdin", "-y", "-loglevel", "error"]);
+    if from.starts_with("http") {
+        cmd.args(["-rw_timeout", "30000000"]);
+    }
+    cmd.args(["-i", from, "-frames:v", "1", "-update", "1"]).arg(out);
     run(cmd, "reading the picture").inspect_err(|_| {
         let _ = std::fs::remove_file(out);
     })
@@ -215,12 +231,12 @@ pub fn take(trip: &Path, src: &Path, kind: Kind) -> Res<PathBuf> {
     let ext = src.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
     let stem = plain_stem(src, kind.name());
     let out = if kind == Kind::Picture && ext != "png" {
-        let out = free_name(&dir, &stem, "png");
+        let (out, _) = reserve(&dir, &stem, "png")?;
         picture_to_png(&src.to_string_lossy(), &out)?;
         out
     } else {
-        let out = free_name(&dir, &stem, &ext);
-        std::fs::copy(src, &out).map_err(|e| {
+        let (out, mut into) = reserve(&dir, &stem, &ext)?;
+        std::fs::File::open(src).and_then(|mut from| std::io::copy(&mut from, &mut into)).map_err(|e| {
             let _ = std::fs::remove_file(&out);
             format!("{}: {e}", src.display())
         })?;
@@ -229,6 +245,11 @@ pub fn take(trip: &Path, src: &Path, kind: Kind) -> Res<PathBuf> {
     let from = format!("dropped in: {}", src.file_name().unwrap_or_default().to_string_lossy());
     note_licences(trip, &dir, &[licence_row(&name_of(&out), &from, None, None, &today())])?;
     Ok(out)
+}
+
+/// The names of the files in `dir` now.
+fn names_in(dir: &Path) -> std::collections::HashSet<String> {
+    std::fs::read_dir(dir).map(|r| r.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect()).unwrap_or_default()
 }
 
 fn name_of(p: &Path) -> String {
@@ -244,7 +265,7 @@ pub fn fetch(trip: &Path, req: &Request, mut on_progress: impl FnMut(f64)) -> Re
     if req.kind == Kind::Picture {
         let named = req.name.as_deref().map(dailix_sheet::project::slug).filter(|s| !s.is_empty());
         let stem = named.unwrap_or_else(|| plain_stem(Path::new(req.url.split(['?', '#']).next().unwrap_or_default()), "picture"));
-        let out = free_name(&dir, &stem, "png");
+        let (out, _) = reserve(&dir, &stem, "png")?;
         picture_to_png(&req.url, &out)?;
         note_licences(trip, &dir, &[licence_row(&name_of(&out), &req.url, None, None, &today())])?;
         on_progress(1.0);
@@ -252,6 +273,7 @@ pub fn fetch(trip: &Path, req: &Request, mut on_progress: impl FnMut(f64)) -> Re
     }
     let ytdlp = program("yt-dlp").ok_or("yt-dlp isn't installed: it's what reads a link's video or sound (the guide's Install page says how)")?;
     let js = ["deno", "node", "bun"].into_iter().find(|n| program(n).is_some());
+    let before = names_in(&dir);
     let mut child = Command::new(ytdlp)
         .args(ytdlp_args(req, &dir, js))
         .stdin(Stdio::null())
@@ -269,9 +291,18 @@ pub fn fetch(trip: &Path, req: &Request, mut on_progress: impl FnMut(f64)) -> Re
     }
     let out = child.wait_with_output().map_err(|e| format!("yt-dlp: {e}"))?;
     if !out.status.success() || got.is_empty() {
+        // Half-made downloads it left go too.
+        for name in names_in(&dir).difference(&before).filter(|n| n.ends_with(".part") || n.ends_with(".ytdl") || n.contains(".part-")) {
+            let _ = std::fs::remove_file(dir.join(name));
+        }
         let said = String::from_utf8_lossy(&out.stderr);
         let last = said.lines().rev().find(|l| l.contains("ERROR")).unwrap_or(said.lines().last().unwrap_or("nothing came of it"));
         return Err(format!("yt-dlp: {}", last.trim()));
+    }
+    // yt-dlp skips a name already there and says it «made» it: that file
+    // is another source's, its licence line isn't this one (audit).
+    if let Some(old) = got.iter().find(|g| before.contains(&name_of(&g.file))) {
+        return Err(format!("{} is there already, from before: give this one a name of its own", name_of(&old.file)));
     }
     let date = today();
     let rows: Vec<String> = got.iter().map(|g| licence_row(&name_of(&g.file), if g.page.is_empty() { &req.url } else { &g.page }, g.licence.as_deref(), g.by.as_deref(), &date)).collect();
@@ -396,8 +427,11 @@ mod tests {
     fn yt_dlp_is_asked_for_flac_or_mp4_a_span_and_a_plain_name() {
         let req = Request { url: "https://example.org/v".into(), kind: Kind::Sfx, span: (Some(12.0), Some(19.5)), name: Some("Гучний бум".into()) };
         let a = ytdlp_args(&req, Path::new("/t/07_sfx"), Some("node")).join(" ");
-        assert!(a.contains("-o /t/07_sfx/huchnyi-bum.%(ext)s") && a.contains("-x --audio-format flac"), "{a}");
-        assert!(a.contains("--download-sections *12-19.5 --force-keyframes-at-cuts") && a.contains("--js-runtimes node") && a.ends_with(" https://example.org/v"), "{a}");
+        assert!(a.contains("-P /t/07_sfx -o huchnyi-bum.%(ext)s") && a.contains("-x --audio-format flac"), "{a}");
+        assert!(a.contains("--download-sections *12-19.5 --force-keyframes-at-cuts") && a.contains("--js-runtimes node") && a.ends_with(" -- https://example.org/v"), "{a}");
+        // A «link» that is an option stays a link.
+        let odd = ytdlp_args(&Request { url: "--exec=touch x".into(), ..req.clone() }, Path::new("/t/07_sfx"), None);
+        assert_eq!(odd[odd.len() - 2..], ["--".to_owned(), "--exec=touch x".to_owned()]);
         let video = ytdlp_args(&Request { kind: Kind::Video, span: (None, None), name: None, ..req }, Path::new("/t/06_external"), None).join(" ");
         assert!(video.contains("%(title).60B.%(ext)s") && video.contains("--merge-output-format mp4") && !video.contains("download-sections") && !video.contains("js-runtimes"), "{video}");
     }
@@ -416,6 +450,7 @@ mod tests {
     fn a_licence_line_marks_what_isnt_known() {
         assert_eq!(licence_row("bum.flac", "https://x", Some("CC0"), None, "2030-05-01"), "| `bum.flac` | https://x (2030-05-01) | CC0 | ⚠ to check |\n");
         assert!(licence_row("a|b.png", "dropped in: a|b.png", None, None, "d").starts_with("| `a/b.png` | dropped in: a/b.png"));
+        assert!(licence_row("a.png", "https://x\r\ny", Some("CC0\t"), None, "d").starts_with("| `a.png` | https://x  y (d) | CC0  |"));
     }
 
     #[test]
@@ -457,6 +492,25 @@ mod tests {
         let all = shelves(&trip);
         let of = |k: Kind| all.iter().find(|s| s.kind == k).unwrap().entries.iter().map(|e| e.file.clone()).collect::<Vec<_>>();
         assert_eq!((of(Kind::Video), of(Kind::Picture)), (vec![], vec!["frame.png".to_owned()]));
+        std::fs::remove_dir_all(&trip).unwrap();
+    }
+
+    #[test]
+    fn two_files_dropped_at_once_with_one_name_both_stay() {
+        let trip = std::env::temp_dir().join(format!("dailix-fetch-race-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&trip);
+        for d in ["a", "b"] {
+            std::fs::create_dir_all(trip.join(d)).unwrap();
+            std::fs::write(trip.join(d).join("x.wav"), d).unwrap();
+        }
+        let (a, b) = std::thread::scope(|s| {
+            let (ta, tb) = (s.spawn(|| take(&trip, &trip.join("a/x.wav"), Kind::Sfx).unwrap()), s.spawn(|| take(&trip, &trip.join("b/x.wav"), Kind::Sfx).unwrap()));
+            (ta.join().unwrap(), tb.join().unwrap())
+        });
+        assert_ne!(a, b);
+        let mut got = vec![std::fs::read_to_string(&a).unwrap(), std::fs::read_to_string(&b).unwrap()];
+        got.sort();
+        assert_eq!(got, ["a", "b"]);
         std::fs::remove_dir_all(&trip).unwrap();
     }
 
