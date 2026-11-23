@@ -155,6 +155,9 @@ pub fn ytdlp_args(req: &Request, dir: &Path, js: Option<&str>) -> Vec<String> {
     }
     match req.kind {
         Kind::Music | Kind::Sfx => args.extend(["-x", "--audio-format", "flac"].map(str::to_owned)),
+        // A stinger lies over the whole frame: as sharp as the film
+        // (4K), where a video for the edit is kept to 1080p.
+        Kind::StingerPack => args.extend(["-f", "bv*[height<=2160]+ba/b[height<=2160]/b", "--merge-output-format", "mp4"].map(str::to_owned)),
         _ => args.extend(["-f", "bv*[height<=1080]+ba/b[height<=1080]/b", "--merge-output-format", "mp4"].map(str::to_owned)),
     }
     if let (from, to) = req.span
@@ -442,8 +445,11 @@ mod tests {
         // A «link» that is an option stays a link.
         let odd = ytdlp_args(&Request { url: "--exec=touch x".into(), ..req.clone() }, Path::new("/t/07_sfx"), None);
         assert_eq!(odd[odd.len() - 2..], ["--".to_owned(), "--exec=touch x".to_owned()]);
-        let video = ytdlp_args(&Request { kind: Kind::Video, span: (None, None), name: None, ..req }, Path::new("/t/06_external"), None).join(" ");
+        let video = ytdlp_args(&Request { kind: Kind::Video, span: (None, None), name: None, ..req.clone() }, Path::new("/t/06_external"), None).join(" ");
         assert!(video.contains("%(title).60B.%(ext)s") && video.contains("--merge-output-format mp4") && !video.contains("download-sections") && !video.contains("js-runtimes"), "{video}");
+        assert!(video.contains("height<=1080"), "{video}");
+        let pack = ytdlp_args(&Request { kind: Kind::StingerPack, span: (None, None), name: None, ..req }, Path::new("/s"), None).join(" ");
+        assert!(pack.contains("height<=2160") && pack.contains("--merge-output-format mp4"), "a pack as sharp as a 4K film: {pack}");
     }
 
     #[test]
