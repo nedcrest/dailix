@@ -208,6 +208,22 @@ fn note_licences(trip: &Path, dir: &Path, rows: &[String]) -> Res<()> {
     f.write_all(rows.concat().as_bytes()).map_err(|e| format!("{}: {e}", file.display()))
 }
 
+/// `file`'s licence and credit noted in its folder's `LICENSES.md`
+/// (blank: to check again), written whole through a temporary file so a
+/// failure leaves the old one. A file with no line gets one.
+pub fn set_terms(file: &Path, licence: &str, credit: &str) -> Res<()> {
+    let (Some(dir), Some(name)) = (file.parent(), file.file_name().map(|n| n.to_string_lossy().into_owned())) else { return Err(format!("{}: not a file", file.display())) };
+    let list = dir.join(layout::LICENSES);
+    let text = std::fs::read_to_string(&list).unwrap_or_default();
+    let filled = |t: &str| dailix_sheet::licences::with_terms(t, &name, Some(licence), Some(credit));
+    let new = match filled(&text) {
+        Some(t) => t,
+        None => filled(&(text + &licence_row(&name, "noted by hand", None, None, &today()))).unwrap_or_default(),
+    };
+    let tmp = dir.join(format!(".{}.tmp", layout::LICENSES));
+    std::fs::write(&tmp, new).and_then(|()| std::fs::rename(&tmp, &list)).map_err(|e| format!("{}: {e}", list.display()))
+}
+
 /// A name in `dir` no file has, `stem.ext`, else `stem-2.ext`, `-3`…,
 /// made at once as an empty file so no other taking gets it (audit: two
 /// dropped `x.wav` picked one name and one overwrote the other).
@@ -498,6 +514,20 @@ mod tests {
         got.sort();
         assert_eq!(got, ["a", "b"]);
         std::fs::remove_dir_all(&trip).unwrap();
+    }
+
+    #[test]
+    fn a_files_licence_is_noted_by_hand() {
+        let dir = std::env::temp_dir().join(format!("dailix-fetch-terms-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(layout::LICENSES), format!("# Stinger packs\n\n{}", licence_row("leaks.mp4", "https://x", None, None, "2030-05-01"))).unwrap();
+        set_terms(&dir.join("leaks.mp4"), "Free with credit", "Some Studio").unwrap();
+        set_terms(&dir.join("own.mp4"), "", "Me").unwrap();
+        let lines = licence_lines(&std::fs::read_to_string(dir.join(layout::LICENSES)).unwrap());
+        assert_eq!((lines[0].licence.as_deref(), lines[0].credit.as_deref(), lines[0].from.as_deref()), (Some("Free with credit"), Some("Some Studio"), Some("https://x (2030-05-01)")));
+        assert_eq!((lines[1].file.as_str(), lines[1].licence.as_deref(), lines[1].credit.as_deref()), ("own.mp4", None, Some("Me")), "a line made for it");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
