@@ -162,7 +162,12 @@ impl App {
                 self.read_shelves();
             }
             OutsideMsg::Url(s) => o.url = s,
-            OutsideMsg::Kind(k) => o.kind = Some(k),
+            // Another kind's files: the player's file isn't among them.
+            OutsideMsg::Kind(k) if k != o.kind() => {
+                o.kind = Some(k);
+                (o.shown, o.preview) = (None, Preview::None);
+            }
+            OutsideMsg::Kind(_) => {}
             OutsideMsg::From(s) => o.from = s,
             OutsideMsg::To(s) => o.to = s,
             OutsideMsg::Name(s) => o.name = s,
