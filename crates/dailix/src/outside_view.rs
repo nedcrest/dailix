@@ -8,7 +8,7 @@ use super::{App, Message, blocking, tip};
 use crate::fetch::{self, Kind};
 use crate::library::Trip;
 use crate::ui;
-use iced::widget::{button, column, container, image, row, scrollable, space, text, text_input, tooltip};
+use iced::widget::{button, column, container, image, row, space, text, text_input, tooltip};
 use omnix::viewer::{Sound, Viewer};
 use std::sync::Mutex;
 use iced::{Alignment, Element, Length, Task};
@@ -46,6 +46,12 @@ pub enum OutsideMsg {
     /// The player's ▶/⏸, its bar or waveform dragged, let go.
     Toggle,
     Scrub(f64),
+    /// The link's span and name shown or folded.
+    More,
+    /// The shown file's licence and credit typed, and noted.
+    Licence(String),
+    Credit(String),
+    SaveTerms,
     ScrubDone,
 }
 
@@ -95,6 +101,11 @@ pub struct Outside {
     /// The file in the player, and the player.
     shown: Option<PathBuf>,
     preview: Preview,
+    /// The link's span and name shown (folded by default).
+    more: bool,
+    /// The shown file's licence and credit as typed.
+    licence: String,
+    credit: String,
 }
 
 impl Outside {
@@ -125,9 +136,20 @@ impl Outside {
         self.preview = Preview::None;
     }
 
+    /// The kind chosen: where a link fetches into and whose files show.
+    fn kind(&self) -> Kind {
+        self.kind.unwrap_or(Kind::Video)
+    }
+
     /// The form's request, if its link and times read.
     fn request(&self) -> Result<fetch::Request, String> {
-        fetch::Request::typed(&self.url, self.kind.unwrap_or(Kind::Video), (&self.from, &self.to), &self.name)
+        fetch::Request::typed(&self.url, self.kind(), (&self.from, &self.to), &self.name)
+    }
+
+    /// The file in the player, as its folder's list has it.
+    fn shown_entry(&self) -> Option<&fetch::Entry> {
+        let shown = self.shown.as_ref()?;
+        self.shelves.iter().flat_map(|s| &s.entries).find(|e| e.path.as_ref() == Some(shown))
     }
 }
 
@@ -144,6 +166,17 @@ impl App {
             OutsideMsg::From(s) => o.from = s,
             OutsideMsg::To(s) => o.to = s,
             OutsideMsg::Name(s) => o.name = s,
+            OutsideMsg::More => o.more = !o.more,
+            OutsideMsg::Licence(s) => o.licence = s,
+            OutsideMsg::Credit(s) => o.credit = s,
+            OutsideMsg::SaveTerms => {
+                let Some(file) = o.shown.clone() else { return Task::none() };
+                match fetch::set_terms(&file, &o.licence, &o.credit) {
+                    Ok(()) => self.notice = Some(format!("Noted in its folder's LICENSES.md: {}", file.file_name().unwrap_or_default().to_string_lossy())),
+                    Err(e) => self.error = Some(e),
+                }
+                self.read_shelves();
+            }
             OutsideMsg::Tick => match &mut o.preview {
                 Preview::Video(v) => v.tick(),
                 Preview::Sound(s, _) => s.tick(),
@@ -162,7 +195,7 @@ impl App {
             OutsideMsg::Fetched(result) => {
                 o.running = None;
                 if result.is_ok() {
-                    (o.url, o.from, o.to, o.name) = Default::default();
+                    (o.url, o.from, o.to, o.name, o.more) = Default::default();
                 }
                 self.came_in(result);
             }
@@ -191,6 +224,8 @@ impl App {
             (OutsideMsg::Show(path), _) => {
                 o.preview = Preview::None;
                 o.shown = path.clone();
+                let e = o.shown_entry();
+                (o.licence, o.credit) = (e.and_then(|e| e.licence.clone()).unwrap_or_default(), e.and_then(|e| e.credit.clone()).unwrap_or_default());
                 let Some(path) = path else { return Task::none() };
                 match fetch::kind_of(&path, None) {
                     Some(Kind::Picture) => o.preview = Preview::Picture(image::Handle::from_path(&path)),
@@ -297,41 +332,86 @@ impl App {
         button(body).padding([12, 16]).width(Length::Fill).style(way_in).on_press(Message::Outside(OutsideMsg::Open)).into()
     }
 
-    /// The view: the link form, the drop place, each kind's files.
+    /// The view (the user, 2026-11-23: the first one wasn't clear): the
+    /// kinds down the left, each with its count and what's left to check;
+    /// the chosen kind's place in the middle, a link to fetch into it
+    /// over its files; the picked file's player and licence on the right.
     pub(super) fn outside_page<'a>(&'a self, trip: &'a Trip) -> Element<'a, Message> {
         let o = &self.outside;
-        let kind = o.kind.unwrap_or(Kind::Video);
-        let kinds = row(Kind::ALL.map(|k| ui::act(k.name(), if k == kind { ui::Kind::Primary } else { ui::Kind::Secondary }).on_press(Message::Outside(OutsideMsg::Kind(k))).into())).spacing(4);
-        let field = |hint: &'static str, value: &'a str, on: fn(String) -> OutsideMsg| text_input(hint, value).size(15).padding(8).on_input(move |s| Message::Outside(on(s)));
+        let kind = o.kind();
+        let kinds = column(o.shelves.iter().map(|s| kind_entry(s, s.kind == kind))).spacing(4).width(KINDS);
+        let middle = column![self.add_form(trip, kind), self.shelf_list(trip, kind)].spacing(18).width(Length::FillPortion(3));
+        let right: Element<'a, Message> = match &o.shown {
+            Some(path) => self.outside_player(path),
+            None => text("Pick a file to play it and note its licence").size(13).style(text::secondary).into(),
+        };
+        row![kinds, middle, container(right).width(Length::FillPortion(2))].spacing(GAP).into()
+    }
+
+    /// The right pane's width (two fifths of what the kinds leave), so
+    /// the player fits it in a narrow window.
+    fn outside_pane(&self) -> f32 {
+        ((self.width / self.scale - 2.0 * PAGE_PAD - KINDS - 2.0 * GAP) * 2.0 / 5.0).max(160.0)
+    }
+
+    /// A link to fetch into `kind`'s place, its span and name folded
+    /// away; files dropped anywhere on the page said to come in too.
+    fn add_form<'a>(&'a self, trip: &'a Trip, kind: Kind) -> Element<'a, Message> {
+        let o = &self.outside;
+        let to = |m: OutsideMsg| Message::Outside(m);
         let ready = !o.busy() && !o.url.trim().is_empty();
-        let go = ui::act(if o.busy() { "Fetching…" } else { "Fetch" }, ui::Kind::Primary).on_press_maybe(ready.then(|| Message::Outside(OutsideMsg::Fetch(trip.root.clone()))));
-        let link = column![
-            text("By link").size(17),
-            // Fetch beside the link, so it stays in sight however narrow.
-            row![field("a link to a video, a song, a sound or a picture", &o.url, OutsideMsg::Url).on_submit_maybe(ready.then(|| Message::Outside(OutsideMsg::Fetch(trip.root.clone())))), go].spacing(8).align_y(Alignment::Center),
-            row![
-                kinds,
-                tip(field("from", &o.from, OutsideMsg::From).width(80), text("Only from here (0:12); empty: the start"), tooltip::Position::Bottom),
-                tip(field("to", &o.to, OutsideMsg::To).width(80), text("Only to here; empty: the end"), tooltip::Position::Bottom),
-                tip(field("name", &o.name, OutsideMsg::Name).width(180), text("The file's name; empty: the source's title"), tooltip::Position::Bottom),
-            ]
-            .spacing(8)
-            .align_y(Alignment::Center)
-            .wrap()
-            .vertical_spacing(8),
-        ]
-        .spacing(10);
-        let drop = container(column![text("Or drop files here").size(17), text("Videos, songs, sounds and pictures from the file manager: each into its folder, pictures as PNG, a sound up to 30 s as a sound effect; a video with «Stinger pack» chosen above, into the stingers' folder").size(13).style(text::secondary)].spacing(4).align_x(Alignment::Center))
-            .width(Length::Fill)
-            .padding(28)
-            .align_x(Alignment::Center)
-            .style(drop_zone);
-        let shelves = row(o.shelves.iter().map(|s| shelf(&trip.root, s, o.shown.as_deref()))).spacing(14);
-        let files = column![link, drop, shelves].spacing(22).width(Length::FillPortion(3));
-        match &o.shown {
-            Some(path) => row![files, container(self.outside_player(path)).width(Length::FillPortion(2))].spacing(20).into(),
-            None => files.max_width(1200).into(),
+        let fetch = || ready.then(|| to(OutsideMsg::Fetch(trip.root.clone())));
+        let go = ui::act(if o.busy() { "Fetching…" } else { "Fetch" }, ui::Kind::Primary).on_press_maybe(fetch());
+        let link = row![text_input(link_hint(kind), &o.url).size(15).padding(8).on_input(|s| Message::Outside(OutsideMsg::Url(s))).on_submit_maybe(fetch()), go].spacing(8).align_y(Alignment::Center);
+        let open = o.more || !(o.from.is_empty() && o.to.is_empty() && o.name.is_empty());
+        let fold = ui::small(if open { "▾ Only a part · a name" } else { "▸ Only a part · a name" }, ui::Kind::Quiet).on_press(to(OutsideMsg::More));
+        let mut form = column![link, fold].spacing(8);
+        if open {
+            let field = |hint: &'static str, value: &'a str, on: fn(String) -> OutsideMsg, w: f32| text_input(hint, value).size(14).padding(6).width(w).on_input(move |s| Message::Outside(on(s)));
+            let label = |s: &'static str| text(s).size(13).style(text::secondary);
+            form = form.push(
+                row![label("From"), field("the start", &o.from, OutsideMsg::From, 90.0), label("to"), field("the end", &o.to, OutsideMsg::To, 90.0), label("Name"), field("the source's title", &o.name, OutsideMsg::Name, 220.0)]
+                    .spacing(8)
+                    .align_y(Alignment::Center)
+                    .wrap()
+                    .vertical_spacing(6),
+            );
         }
+        let drop = tip(text("⇣ Or drop files anywhere on this page").size(12).style(text::secondary), text(drop_hint(kind)), tooltip::Position::Bottom);
+        container(form.push(drop)).padding(14).width(Length::Fill).style(drop_zone).into()
+    }
+
+    /// `kind`'s files: its name and folder over them, each with its
+    /// licence or that it's to check; the one in the player framed.
+    fn shelf_list<'a>(&'a self, trip: &'a Trip, kind: Kind) -> Element<'a, Message> {
+        let o = &self.outside;
+        let Some(s) = o.shelves.iter().find(|s| s.kind == kind) else { return space().into() };
+        let folder = tip(ui::small("Show the folder", ui::Kind::Quiet).on_press(Message::ShowFolder(kind.dir(&trip.root))), text("Its files and LICENSES.md in the file manager"), tooltip::Position::Bottom);
+        let head = row![text(kind.name()).size(17), space().width(Length::Fill), folder].align_y(Alignment::Center);
+        let list: Element<'a, Message> = if s.entries.is_empty() {
+            text("Nothing here yet").size(13).style(text::secondary).into()
+        } else {
+            column(s.entries.iter().map(|e| entry(e, o.shown.as_deref()))).spacing(6).into()
+        };
+        column![head, list].spacing(10).into()
+    }
+
+    /// The picked file's licence and whom to credit, as typed; where it
+    /// came from.
+    fn terms<'a>(&'a self) -> Element<'a, Message> {
+        let o = &self.outside;
+        let to = |m: OutsideMsg| Message::Outside(m);
+        let label = |s: &'static str| text(s).size(12).style(text::secondary);
+        let from = o.shown_entry().and_then(|e| e.from.clone()).unwrap_or_default();
+        column![
+            label("Licence"),
+            text_input("CC BY 4.0, free with credit…", &o.licence).size(14).padding(6).on_input(move |s| to(OutsideMsg::Licence(s))).on_submit(to(OutsideMsg::SaveTerms)),
+            label("Credit"),
+            text_input("whom to name in the credits", &o.credit).size(14).padding(6).on_input(move |s| to(OutsideMsg::Credit(s))).on_submit(to(OutsideMsg::SaveTerms)),
+            row![text(from).size(11).style(text::secondary).width(Length::Fill), ui::small("Save", ui::Kind::Secondary).on_press(to(OutsideMsg::SaveTerms))].spacing(8).align_y(Alignment::Center),
+        ]
+        .spacing(4)
+        .into()
     }
 
     /// The picked file in its player: a video's, a sound's waveform, a
@@ -342,16 +422,16 @@ impl App {
         let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
         // A stinger pack: cut into transitions in Omnix.
         let pack = Kind::StingerPack.dir(self.trip_open.as_deref().unwrap_or(std::path::Path::new(""))).join("");
-        let cut = path.starts_with(&pack).then(|| tip(ui::small("→ Cut in Omnix", ui::Kind::Primary).on_press(to(OutsideMsg::CutInOmnix(path.to_path_buf()))), text("Its stingers cut into transitions there, tried on the trip's edit"), tooltip::Position::Bottom));
+        let cut = path.starts_with(&pack).then(|| tip(ui::small("→ Cut in Omnix", ui::Kind::Secondary).on_press(to(OutsideMsg::CutInOmnix(path.to_path_buf()))), text("Its stingers cut into transitions there, tried on the trip's edit"), tooltip::Position::Bottom));
         let head = row![text(name).size(15), space().width(Length::Fill)].push(cut).push(ui::small("✕", ui::Kind::Quiet).on_press(to(OutsideMsg::Show(None)))).spacing(8).align_y(Alignment::Center);
         let body: Element<'a, Message> = match &self.outside.preview {
-            Preview::Video(v) => super::player_ui::video(v, 300.0, controls()),
-            Preview::Sound(snd, _) => super::player_ui::sound(snd, 140.0, 520.0, controls()),
-            Preview::Picture(h) => image(h.clone()).height(360).into(),
+            Preview::Video(v) => super::player_ui::video(v, (self.outside_pane() / v.aspect()).min(300.0), controls()),
+            Preview::Sound(snd, _) => super::player_ui::sound(snd, 140.0, self.outside_pane().min(520.0), controls()),
+            Preview::Picture(h) => image(h.clone()).width(self.outside_pane()).height(360).into(),
             Preview::Reading => text("Opening…").size(13).style(text::secondary).into(),
             Preview::None => text("Can't be shown here").size(13).style(text::secondary).into(),
         };
-        column![head, body].spacing(10).into()
+        column![head, body, self.terms()].spacing(12).into()
     }
 }
 
@@ -363,9 +443,9 @@ fn way_in(theme: &iced::Theme, status: button::Status) -> button::Style {
     button::Style { background: Some(bg.into()), text_color: p.background.base.text, border: iced::Border { color: p.primary.base.color, width: 1.5, radius: 10.0.into() }, ..Default::default() }
 }
 
-/// The file in the player, in its column: framed in the accent, its
-/// lines as readable as the others'.
-fn shown_entry(theme: &iced::Theme, status: button::Status) -> button::Style {
+/// The chosen kind and the file in the player: framed in the accent,
+/// its lines as readable as the others'.
+fn picked(theme: &iced::Theme, status: button::Status) -> button::Style {
     let p = theme.extended_palette();
     button::Style { border: iced::Border { color: p.primary.strong.color, width: 1.5, radius: 4.0.into() }, ..button::text(theme, status) }
 }
@@ -376,22 +456,52 @@ fn drop_zone(theme: &iced::Theme) -> container::Style {
     container::Style { border: iced::Border { color: p.background.strong.color, width: 2.0, radius: 10.0.into() }, background: Some(p.background.weak.color.scale_alpha(0.3).into()), ..Default::default() }
 }
 
-/// One kind's column: its heading (a click shows the folder), then each
-/// file with its licence and whom to credit, or that they're to check.
-fn shelf<'a>(root: &std::path::Path, s: &'a fetch::Shelf, shown: Option<&std::path::Path>) -> Element<'a, Message> {
-    let check = if s.to_check() > 0 { format!(" · ⚠ {}", s.to_check()) } else { String::new() };
-    let head = tip(ui::small(format!("{} · {}{check}", s.kind.name(), s.entries.len()), ui::Kind::Quiet).on_press(Message::ShowFolder(s.kind.dir(root))), text("Show the folder; fill in its LICENSES.md by hand"), tooltip::Position::Bottom);
-    let entry = |e: &'a fetch::Entry| -> Element<'a, Message> {
-        let terms = match (&e.licence, &e.credit) {
-            (Some(l), Some(c)) => format!("{l} · {c}"),
-            (Some(l), None) => format!("{l} · ⚠ credit to check"),
-            (None, _) => "⚠ licence to check".to_owned(),
-        };
-        let here = e.path.is_some() && e.path.as_deref() == shown;
-        let body = column![text(e.file.as_str()).size(13), text(terms).size(11).style(if e.to_check() { text::warning } else { text::secondary })].spacing(1);
-        // A click shows it in the player; the one shown on a lighter ground.
-        button(body).padding([2, 4]).width(Length::Fill).style(if here { shown_entry } else { button::text }).on_press_maybe(e.path.clone().map(|p| Message::Outside(OutsideMsg::Show(Some(p))))).into()
+/// The kinds' column's width, the room between the columns, the page's
+/// own padding at each side.
+const KINDS: f32 = 210.0;
+const GAP: f32 = 24.0;
+const PAGE_PAD: f32 = 16.0;
+
+/// A kind on the left: its name, how many files, how many to check;
+/// the chosen one framed in the accent.
+fn kind_entry<'a>(s: &fetch::Shelf, on: bool) -> Element<'a, Message> {
+    let check = s.to_check();
+    let mut facts = row![text(s.kind.name()).size(14), space().width(Length::Fill), text(s.entries.len().to_string()).size(12).style(text::secondary)].spacing(6).align_y(Alignment::Center);
+    if check > 0 {
+        facts = facts.push(text(format!("⚠ {check}")).size(12).style(text::warning));
+    }
+    button(facts).padding([6, 10]).width(Length::Fill).style(if on { picked } else { button::text }).on_press(Message::Outside(OutsideMsg::Kind(s.kind))).into()
+}
+
+/// A file in the list: its name, its licence and whom to credit or
+/// that they're to check; a click shows it in the player.
+fn entry<'a>(e: &'a fetch::Entry, shown: Option<&std::path::Path>) -> Element<'a, Message> {
+    let terms = match (&e.licence, &e.credit) {
+        (Some(l), Some(c)) => format!("{l} · {c}"),
+        (Some(l), None) => format!("{l} · ⚠ credit to check"),
+        (None, _) => "⚠ licence to check".to_owned(),
     };
-    let list: Element<'a, Message> = if s.entries.is_empty() { text("none yet").size(12).style(text::secondary).into() } else { scrollable(column(s.entries.iter().map(entry)).spacing(8)).height(Length::Shrink).into() };
-    column![head, list].spacing(8).width(Length::FillPortion(1)).into()
+    let here = e.path.is_some() && e.path.as_deref() == shown;
+    let body = column![text(e.file.as_str()).size(14), text(terms).size(11).style(if e.to_check() { text::warning } else { text::secondary })].spacing(1);
+    button(body).padding([4, 8]).width(Length::Fill).style(if here { picked } else { button::text }).on_press_maybe(e.path.clone().map(|p| Message::Outside(OutsideMsg::Show(Some(p))))).into()
+}
+
+/// What a link field asks for, by the kind it fetches into.
+fn link_hint(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Video => "a link to a video (YouTube and others)",
+        Kind::Music => "a link to a song: its sound is taken",
+        Kind::Sfx => "a link to a sound effect",
+        Kind::Picture => "a link to a picture",
+        Kind::StingerPack => "a link to a video of transitions, whole",
+    }
+}
+
+/// Where dropped files go, said in a hover hint.
+fn drop_hint(kind: Kind) -> String {
+    let mut s = "From the file manager: each into its own folder by what it is, pictures as PNG, a sound up to 30 s as a sound effect".to_owned();
+    if kind == Kind::StingerPack {
+        s.push_str("; a video, while Stinger pack is chosen, into the stinger packs");
+    }
+    s
 }
