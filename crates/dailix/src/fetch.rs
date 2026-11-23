@@ -29,6 +29,11 @@ pub enum Kind {
 impl Kind {
     pub const ALL: [Kind; 5] = [Kind::Video, Kind::Music, Kind::Sfx, Kind::Picture, Kind::StingerPack];
 
+    /// It comes as a video, in a quality to choose (`heights`).
+    pub fn has_quality(self) -> bool {
+        matches!(self, Kind::Video | Kind::StingerPack)
+    }
+
     /// Its folder for trip `trip`: the trip's own for its kind, or the
     /// shared stingers' folder (within the trip only if there's no
     /// configuration folder to hold it).
@@ -106,13 +111,15 @@ pub fn seconds(text: &str) -> Option<f64> {
 }
 
 /// What to fetch: a link, what it is, optionally a span of it (seconds)
-/// and a name for the file (else the source's title).
+/// and a name for the file (else the source's title), and for a video
+/// the picture's height at most (else the best there is).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Request {
     pub url: String,
     pub kind: Kind,
     pub span: (Option<f64>, Option<f64>),
     pub name: Option<String>,
+    pub height: Option<u32>,
 }
 
 impl Request {
@@ -131,7 +138,7 @@ impl Request {
             return Err(format!("{from} isn't before {to}"));
         }
         let name = Some(name.trim().to_owned()).filter(|n| !n.is_empty());
-        Ok(Request { url: url.to_owned(), kind, span, name })
+        Ok(Request { url: url.to_owned(), kind, span, name, height: None })
     }
 }
 
@@ -140,8 +147,9 @@ impl Request {
 const PRINTED: &str = "after_move:DAILIX\t%(filepath)s\t%(license)s\t%(uploader)s\t%(webpage_url)s";
 
 /// yt-dlp's arguments for `req` into folder `dir`: no playlist, no file
-/// written over, plain file names; sound as FLAC, video at most 1080p as
-/// MP4; a span cut exactly (at its frames, not the nearest keyframe).
+/// written over, plain file names; sound as FLAC, video as MP4 at the
+/// height chosen or the best there is (the user, 2026-11-23); a span cut
+/// exactly (at its frames, not the nearest keyframe).
 pub fn ytdlp_args(req: &Request, dir: &Path, js: Option<&str>) -> Vec<String> {
     let name = req.name.as_deref().map(dailix_sheet::project::slug).filter(|s| !s.is_empty()).unwrap_or_else(|| "%(title).60B".to_owned());
     let mut args: Vec<String> = ["--no-playlist", "--restrict-filenames", "--no-overwrites", "--newline", "--progress"].map(str::to_owned).to_vec();
@@ -155,10 +163,10 @@ pub fn ytdlp_args(req: &Request, dir: &Path, js: Option<&str>) -> Vec<String> {
     }
     match req.kind {
         Kind::Music | Kind::Sfx => args.extend(["-x", "--audio-format", "flac"].map(str::to_owned)),
-        // A stinger lies over the whole frame: as sharp as the film
-        // (4K), where a video for the edit is kept to 1080p.
-        Kind::StingerPack => args.extend(["-f", "bv*[height<=2160]+ba/b[height<=2160]/b", "--merge-output-format", "mp4"].map(str::to_owned)),
-        _ => args.extend(["-f", "bv*[height<=1080]+ba/b[height<=1080]/b", "--merge-output-format", "mp4"].map(str::to_owned)),
+        _ => {
+            let format = req.height.map_or_else(|| "bv*+ba/b".to_owned(), |h| format!("bv*[height<={h}]+ba/b[height<={h}]/b"));
+            args.extend(["-f".to_owned(), format, "--merge-output-format".to_owned(), "mp4".to_owned()]);
+        }
     }
     if let (from, to) = req.span
         && (from.is_some() || to.is_some())
@@ -225,6 +233,52 @@ pub fn set_terms(file: &Path, licence: &str, credit: &str) -> Res<()> {
     };
     let tmp = dir.join(format!(".{}.tmp", layout::LICENSES));
     std::fs::write(&tmp, new).and_then(|()| std::fs::rename(&tmp, &list)).map_err(|e| format!("{}: {e}", list.display()))
+}
+
+/// The heights `url`'s video comes in, largest first: yt-dlp asked for
+/// its formats (`-J`), nothing downloaded. For the quality to choose
+/// before a fetch (Omnix gap 124).
+pub fn heights(url: &str) -> Res<Vec<u32>> {
+    let ytdlp = program("yt-dlp").ok_or("yt-dlp isn't installed")?;
+    let mut cmd = Command::new(ytdlp);
+    cmd.args(["-J", "--no-playlist", "--socket-timeout", "30"]);
+    if let Some(js) = ["deno", "node", "bun"].into_iter().find(|n| program(n).is_some()) {
+        cmd.args(["--js-runtimes", js]);
+    }
+    let out = cmd.arg("--").arg(url).stdin(Stdio::null()).output().map_err(|e| format!("yt-dlp: {e}"))?;
+    if !out.status.success() {
+        let said = String::from_utf8_lossy(&out.stderr);
+        return Err(format!("yt-dlp: {}", said.lines().rev().find(|l| l.contains("ERROR")).unwrap_or("it couldn't read the link").trim()));
+    }
+    Ok(heights_in(&String::from_utf8_lossy(&out.stdout)))
+}
+
+/// The heights of the formats with a picture in yt-dlp's `-J` answer,
+/// each once, largest first.
+pub fn heights_in(json: &str) -> Vec<u32> {
+    let v: serde_json::Value = serde_json::from_str(json).unwrap_or_default();
+    let mut hs: Vec<u32> = v["formats"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|f| f["vcodec"].as_str().is_some_and(|c| c != "none"))
+        .filter_map(|f| f["height"].as_u64().and_then(|h| u32::try_from(h).ok()))
+        .filter(|&h| h > 0)
+        .collect();
+    hs.sort_unstable_by(|a, b| b.cmp(a));
+    hs.dedup();
+    hs
+}
+
+/// A height as people say it: «2160p (4K)».
+pub fn quality_name(height: u32) -> String {
+    match height {
+        2160 => "2160p (4K)".to_owned(),
+        1440 => "1440p (2K)".to_owned(),
+        1080 => "1080p (Full HD)".to_owned(),
+        720 => "720p (HD)".to_owned(),
+        h => format!("{h}p"),
+    }
 }
 
 /// A name in `dir` no file has, `stem.ext`, else `stem-2.ext`, `-3`…,
@@ -438,7 +492,7 @@ mod tests {
 
     #[test]
     fn yt_dlp_is_asked_for_flac_or_mp4_a_span_and_a_plain_name() {
-        let req = Request { url: "https://example.org/v".into(), kind: Kind::Sfx, span: (Some(12.0), Some(19.5)), name: Some("Гучний бум".into()) };
+        let req = Request { url: "https://example.org/v".into(), kind: Kind::Sfx, span: (Some(12.0), Some(19.5)), name: Some("Гучний бум".into()), height: None };
         let a = ytdlp_args(&req, Path::new("/t/07_sfx"), Some("node")).join(" ");
         assert!(a.contains("-P /t/07_sfx -o huchnyi-bum.%(ext)s") && a.contains("-x --audio-format flac"), "{a}");
         assert!(a.contains("--download-sections *12-19.5 --force-keyframes-at-cuts") && a.contains("--js-runtimes node") && a.ends_with(" -- https://example.org/v"), "{a}");
@@ -447,9 +501,9 @@ mod tests {
         assert_eq!(odd[odd.len() - 2..], ["--".to_owned(), "--exec=touch x".to_owned()]);
         let video = ytdlp_args(&Request { kind: Kind::Video, span: (None, None), name: None, ..req.clone() }, Path::new("/t/06_external"), None).join(" ");
         assert!(video.contains("%(title).60B.%(ext)s") && video.contains("--merge-output-format mp4") && !video.contains("download-sections") && !video.contains("js-runtimes"), "{video}");
-        assert!(video.contains("height<=1080"), "{video}");
-        let pack = ytdlp_args(&Request { kind: Kind::StingerPack, span: (None, None), name: None, ..req }, Path::new("/s"), None).join(" ");
-        assert!(pack.contains("height<=2160") && pack.contains("--merge-output-format mp4"), "a pack as sharp as a 4K film: {pack}");
+        assert!(video.contains("-f bv*+ba/b ") && !video.contains("height"), "the best there is: {video}");
+        let pack = ytdlp_args(&Request { kind: Kind::StingerPack, span: (None, None), name: None, height: Some(1440), ..req }, Path::new("/s"), None).join(" ");
+        assert!(pack.contains("bv*[height<=1440]+ba/b[height<=1440]/b") && pack.contains("--merge-output-format mp4"), "the height chosen: {pack}");
     }
 
     #[test]
@@ -520,6 +574,14 @@ mod tests {
         got.sort();
         assert_eq!(got, ["a", "b"]);
         std::fs::remove_dir_all(&trip).unwrap();
+    }
+
+    #[test]
+    fn a_links_heights_are_its_pictures_largest_first() {
+        let json = r#"{"formats":[{"vcodec":"none","height":null},{"vcodec":"avc1","height":360},{"vcodec":"vp9","height":2160},{"vcodec":"av01","height":2160},{"vcodec":"vp9","height":1080},{"height":720}]}"#;
+        assert_eq!(heights_in(json), [2160, 1080, 360], "sound only and unknown codecs left out");
+        assert!(heights_in("not json").is_empty());
+        assert_eq!((quality_name(2160).as_str(), quality_name(480).as_str()), ("2160p (4K)", "480p"));
     }
 
     #[test]
