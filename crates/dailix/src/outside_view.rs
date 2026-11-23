@@ -8,7 +8,7 @@ use super::{App, Message, blocking, tip};
 use crate::fetch::{self, Kind};
 use crate::library::Trip;
 use crate::ui;
-use iced::widget::{button, column, container, image, row, space, text, text_input, tooltip};
+use iced::widget::{button, column, container, image, pick_list, row, space, text, text_input, tooltip};
 use omnix::viewer::{Sound, Viewer};
 use std::sync::Mutex;
 use iced::{Alignment, Element, Length, Task};
@@ -46,6 +46,13 @@ pub enum OutsideMsg {
     /// The player's ▶/⏸, its bar or waveform dragged, let go.
     Toggle,
     Scrub(f64),
+    /// The link left as typed for a moment (its keystroke's count): its
+    /// qualities are looked up then, not at each key.
+    Settled(u64),
+    /// A link's video's heights, largest first, or why they weren't read.
+    Qualities(String, Result<Vec<u32>, String>),
+    /// A quality picked in the list.
+    Height(Quality),
     /// The link's span and name shown or folded.
     More,
     /// The shown file's licence and credit typed, and noted.
@@ -106,6 +113,24 @@ pub struct Outside {
     /// The shown file's licence and credit as typed.
     licence: String,
     credit: String,
+    /// The heights the link's video comes in, for that link, or why
+    /// they weren't read (Omnix gap 124); the link being looked up.
+    qualities: Option<(String, Result<Vec<u32>, String>)>,
+    looking: Option<String>,
+    /// The height picked; none: the largest there is.
+    height: Option<u32>,
+    /// The link's keystrokes so far: a lookup waits for them to settle.
+    typed: u64,
+}
+
+/// A height in the quality list, named as people say it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Quality(u32);
+
+impl std::fmt::Display for Quality {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&fetch::quality_name(self.0))
+    }
 }
 
 impl Outside {
@@ -141,9 +166,17 @@ impl Outside {
         self.kind.unwrap_or(Kind::Video)
     }
 
-    /// The form's request, if its link and times read.
+    /// The form's request, if its link and times read; a video at the
+    /// height picked, else the best there is.
     fn request(&self) -> Result<fetch::Request, String> {
-        fetch::Request::typed(&self.url, self.kind(), (&self.from, &self.to), &self.name)
+        let mut r = fetch::Request::typed(&self.url, self.kind(), (&self.from, &self.to), &self.name)?;
+        r.height = self.height.filter(|_| self.kind().has_quality());
+        Ok(r)
+    }
+
+    /// The heights looked up for the link as it stands now.
+    fn heights(&self) -> Option<&Result<Vec<u32>, String>> {
+        self.qualities.as_ref().filter(|(u, _)| u == self.url.trim()).map(|(_, r)| r)
     }
 
     /// The file in the player, as its folder's list has it.
@@ -161,11 +194,27 @@ impl App {
                 o.open = true;
                 self.read_shelves();
             }
-            OutsideMsg::Url(s) => o.url = s,
+            OutsideMsg::Url(s) => {
+                (o.url, o.height) = (s, None);
+                o.typed += 1;
+                let typed = o.typed;
+                return Task::perform(blocking(|| std::thread::sleep(std::time::Duration::from_millis(600))), move |()| Message::Outside(OutsideMsg::Settled(typed)));
+            }
+            OutsideMsg::Settled(typed) if typed == o.typed => return self.look_up(),
+            OutsideMsg::Settled(_) => {}
+            OutsideMsg::Qualities(url, result) => {
+                if o.looking.as_ref() == Some(&url) {
+                    o.looking = None;
+                }
+                o.qualities = Some((url, result));
+            }
+            // The largest picked is «the best there is», as unpicked.
+            OutsideMsg::Height(q) => o.height = Some(q.0).filter(|&h| o.heights().and_then(|r| r.as_ref().ok()).and_then(|hs| hs.first()) != Some(&h)),
             // Another kind's files: the player's file isn't among them.
             OutsideMsg::Kind(k) if k != o.kind() => {
                 o.kind = Some(k);
                 (o.shown, o.preview) = (None, Preview::None);
+                return self.look_up();
             }
             OutsideMsg::Kind(_) => {}
             OutsideMsg::From(s) => o.from = s,
@@ -201,6 +250,7 @@ impl App {
                 o.running = None;
                 if result.is_ok() {
                     (o.url, o.from, o.to, o.name, o.more) = Default::default();
+                    (o.qualities, o.height) = (None, None);
                 }
                 self.came_in(result);
             }
@@ -274,6 +324,22 @@ impl App {
             _ => {}
         }
         Task::none()
+    }
+
+    /// The link's qualities asked for, off the window's thread: a video
+    /// kind's web link not yet looked up.
+    fn look_up(&mut self) -> Task<Message> {
+        let o = &mut self.outside;
+        let url = o.url.trim().to_owned();
+        let link = url.starts_with("http://") || url.starts_with("https://");
+        if !o.kind().has_quality() || !link || o.heights().is_some() || o.looking.as_ref() == Some(&url) {
+            return Task::none();
+        }
+        o.looking = Some(url.clone());
+        Task::perform(blocking({
+            let url = url.clone();
+            move || fetch::heights(&url)
+        }), move |r| Message::Outside(OutsideMsg::Qualities(url.clone(), r)))
     }
 
     fn start_fetch(&mut self, trip: PathBuf) -> Task<Message> {
@@ -368,9 +434,13 @@ impl App {
         let fetch = || ready.then(|| to(OutsideMsg::Fetch(trip.root.clone())));
         let go = ui::act(if o.busy() { "Fetching…" } else { "Fetch" }, ui::Kind::Primary).on_press_maybe(fetch());
         let link = row![text_input(link_hint(kind), &o.url).size(15).padding(8).on_input(|s| Message::Outside(OutsideMsg::Url(s))).on_submit_maybe(fetch()), go].spacing(8).align_y(Alignment::Center);
+        let mut form_top: Vec<Element<'a, Message>> = vec![link.into()];
+        if let Some(q) = self.quality_row() {
+            form_top.push(q);
+        }
         let open = o.more || !(o.from.is_empty() && o.to.is_empty() && o.name.is_empty());
         let fold = ui::small(if open { "▾ Only a part · a name" } else { "▸ Only a part · a name" }, ui::Kind::Quiet).on_press(to(OutsideMsg::More));
-        let mut form = column![link, fold].spacing(8);
+        let mut form = column(form_top).push(fold).spacing(8);
         if open {
             let field = |hint: &'static str, value: &'a str, on: fn(String) -> OutsideMsg, w: f32| text_input(hint, value).size(14).padding(6).width(w).on_input(move |s| Message::Outside(on(s)));
             let label = |s: &'static str| text(s).size(13).style(text::secondary);
@@ -384,6 +454,29 @@ impl App {
         }
         let drop = tip(text("⇣ Or drop files anywhere on this page").size(12).style(text::secondary), text(drop_hint(kind)), tooltip::Position::Bottom);
         container(form.push(drop)).padding(14).width(Length::Fill).style(drop_zone).into()
+    }
+
+    /// The link's quality: a list of its heights, the largest picked
+    /// unless another is; while they're read, that; unread, the best.
+    fn quality_row<'a>(&'a self) -> Option<Element<'a, Message>> {
+        let o = &self.outside;
+        let url = o.url.trim();
+        if !o.kind().has_quality() || url.is_empty() {
+            return None;
+        }
+        let label = text("Quality").size(13).style(text::secondary);
+        let quiet = |s: String| text(s).size(12).style(text::secondary);
+        let body: Element<'a, Message> = match o.heights() {
+            Some(Ok(hs)) if !hs.is_empty() => {
+                let picked = Quality(o.height.unwrap_or(hs[0]));
+                pick_list(hs.iter().copied().map(Quality).collect::<Vec<_>>(), Some(picked), |q| Message::Outside(OutsideMsg::Height(q))).text_size(13).padding([4, 8]).into()
+            }
+            Some(Ok(_)) => quiet("the best there is".into()).into(),
+            Some(Err(e)) => tip(quiet("the best there is".into()), text(format!("Its qualities couldn't be read: {e}")), tooltip::Position::Bottom),
+            None if o.looking.as_deref() == Some(url) => quiet("looking them up…".into()).into(),
+            None => return None,
+        };
+        Some(row![label, body].spacing(8).align_y(Alignment::Center).into())
     }
 
     /// `kind`'s files: its name and folder over them, each with its

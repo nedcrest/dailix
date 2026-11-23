@@ -82,6 +82,14 @@ enum Command {
         /// The file's name (default: the source's title).
         #[arg(long)]
         name: Option<String>,
+        /// A video's picture at most this high (`1080`); default the best
+        /// there is. `--qualities` lists them.
+        #[arg(long)]
+        height: Option<u32>,
+        /// Only list the heights the link's video comes in, largest first;
+        /// nothing fetched.
+        #[arg(long)]
+        qualities: bool,
     },
     /// Files taken into a trip as outside material: each into its folder
     /// by its ending (a sound up to 30 s is a sound effect, else music;
@@ -429,10 +437,17 @@ fn places_cmd(cmd: Command) -> Result<(), Box<dyn std::error::Error>> {
 fn fetch_cmd(cmd: Command) -> Result<(), Box<dyn std::error::Error>> {
     let in_trip = |trip: &std::path::Path| if dailix_sheet::Layout::new(trip).is_project() { Ok(()) } else { Err(format!("not a Dailix trip: {}", trip.display())) };
     match cmd {
-        Command::Fetch { trip, url, kind, from, to, name } => {
+        Command::Fetch { trip, url, kind, from, to, name, height, qualities } => {
             in_trip(&trip)?;
             // Checked as the window checks it: a web link, times in order.
-            let req = fetch::Request::typed(&url, kind, (from.as_deref().unwrap_or(""), to.as_deref().unwrap_or("")), name.as_deref().unwrap_or(""))?;
+            let mut req = fetch::Request::typed(&url, kind, (from.as_deref().unwrap_or(""), to.as_deref().unwrap_or("")), name.as_deref().unwrap_or(""))?;
+            if qualities {
+                for h in fetch::heights(&req.url)? {
+                    println!("{}", fetch::quality_name(h));
+                }
+                return Ok(());
+            }
+            req.height = height;
             for f in fetch::fetch(&trip, &req, |_| {})? {
                 println!("{}", f.strip_prefix(&trip).unwrap_or(&f).display());
             }
