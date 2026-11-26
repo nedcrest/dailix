@@ -9,8 +9,8 @@
 use crate::voice::{Res, program, run};
 use dailix_sheet::footage::{PICTURE_EXT, SOUND_EXT, VIDEO_EXT};
 use dailix_sheet::layout;
-pub use dailix_sheet::licences::{Entry, licence_lines, licence_row};
-use std::io::{BufRead, Write};
+pub use dailix_sheet::licences::{Entry, licence_row};
+use std::io::BufRead;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -211,28 +211,42 @@ fn note_licences(trip: &Path, dir: &Path, rows: &[String]) -> Res<()> {
     if !file.exists() && dir.starts_with(trip) {
         dailix_sheet::Layout::new(trip).create().map_err(|e| format!("{}: {e}", trip.display()))?;
     }
-    // The shared stingers' folder heads its own.
-    if !file.exists() {
-        std::fs::write(&file, layout::licences_header("Stinger packs")).map_err(|e| format!("{}: {e}", file.display()))?;
-    }
-    let mut f = std::fs::OpenOptions::new().create(true).append(true).open(&file).map_err(|e| format!("{}: {e}", file.display()))?;
-    f.write_all(rows.concat().as_bytes()).map_err(|e| format!("{}: {e}", file.display()))
+    // Each row on its own line, under a heading (the shared stingers'
+    // folder heads its own): `with_row`, as `set_terms` writes.
+    let text = std::fs::read_to_string(&file).unwrap_or_default();
+    let text = rows.iter().fold(text, |t, row| dailix_sheet::licences::with_row(&t, &heading_of(dir), row));
+    write_whole(&file, &text)
 }
 
 /// `file`'s licence and credit noted in its folder's `LICENSES.md`
 /// (blank: to check again), written whole through a temporary file so a
 /// failure leaves the old one. A file with no line gets one.
 pub fn set_terms(file: &Path, licence: &str, credit: &str) -> Res<()> {
+    use dailix_sheet::licences::{line_for, with_row, with_terms};
     let (Some(dir), Some(name)) = (file.parent(), file.file_name().map(|n| n.to_string_lossy().into_owned())) else { return Err(format!("{}: not a file", file.display())) };
     let list = dir.join(layout::LICENSES);
-    let text = std::fs::read_to_string(&list).unwrap_or_default();
-    let filled = |t: &str| dailix_sheet::licences::with_terms(t, &name, Some(licence), Some(credit));
-    let new = match filled(&text) {
-        Some(t) => t,
-        None => filled(&(text + &licence_row(&name, "noted by hand", None, None, &today()))).unwrap_or_default(),
-    };
-    let tmp = dir.join(format!(".{}.tmp", layout::LICENSES));
-    std::fs::write(&tmp, new).and_then(|()| std::fs::rename(&tmp, &list)).map_err(|e| format!("{}: {e}", list.display()))
+    let mut text = std::fs::read_to_string(&list).unwrap_or_default();
+    if line_for(&text, &name).is_none() {
+        text = with_row(&text, &heading_of(dir), &licence_row(&name, "noted by hand", None, None, &today()));
+    }
+    // Never written empty (audit 2026-11-26: a missed line wrote "").
+    let new = with_terms(&text, &name, Some(licence), Some(credit)).ok_or_else(|| format!("{}: no line for {name}", list.display()))?;
+    write_whole(&list, &new)
+}
+
+/// A LICENSES.md written whole, through a temporary file (Omnix's
+/// `fsutil::replace_file`).
+fn write_whole(list: &Path, text: &str) -> Res<()> {
+    omnix::fsutil::replace_file(list, text.as_bytes()).map_err(|e| format!("{}: {e:#}", list.display()))
+}
+
+/// The heading a LICENSES.md made in `dir` gets: the stinger packs' in
+/// their shared folder, else the kind its name says.
+fn heading_of(dir: &Path) -> String {
+    if omnix::stinger::packs().is_some_and(|p| p == dir) {
+        return "Stinger packs".to_owned();
+    }
+    Kind::ALL.iter().find(|k| dir.ends_with(k.dir(Path::new("")))).map_or_else(|| "Outside material".to_owned(), |k| k.name().to_owned())
 }
 
 /// The heights `url`'s video comes in, largest first: yt-dlp asked for
@@ -442,10 +456,10 @@ pub fn shelves(trip: &Path) -> Vec<Shelf> {
     let mut shelves: Vec<Shelf> = Kind::ALL.map(|kind| Shelf { kind, entries: Vec::new() }).to_vec();
     for folder in Kind::ALL {
         let dir = folder.dir(trip);
-        let lines = std::fs::read_to_string(dir.join(layout::LICENSES)).map(|t| licence_lines(&t)).unwrap_or_default();
+        let lines = std::fs::read_to_string(dir.join(layout::LICENSES)).unwrap_or_default();
         for path in std::fs::read_dir(&dir).map_or_else(|_| Vec::new(), |r| r.flatten().map(|e| e.path()).filter(|p| p.is_file() && p.file_name().is_some_and(|n| n != layout::LICENSES)).collect()) {
             let file = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
-            let line = lines.iter().rev().find(|l| l.file == file).cloned();
+            let line = dailix_sheet::licences::line_for(&lines, &file);
             let entry = Entry { path: Some(path.clone()), ..line.unwrap_or(Entry { file, path: None, from: None, licence: None, credit: None }) };
             let kind = kind_in(folder, &path);
             shelves.iter_mut().find(|s| s.kind == kind).expect("every kind has a shelf").entries.push(entry);
@@ -460,6 +474,7 @@ pub fn shelves(trip: &Path) -> Vec<Shelf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dailix_sheet::licences::licence_lines;
 
     #[test]
     fn a_dropped_file_goes_by_its_ending_and_a_short_sound_is_an_effect() {
@@ -582,6 +597,23 @@ mod tests {
         assert_eq!(heights_in(json), [2160, 1080, 360], "sound only and unknown codecs left out");
         assert!(heights_in("not json").is_empty());
         assert_eq!((quality_name(2160).as_str(), quality_name(480).as_str()), ("2160p (4K)", "480p"));
+    }
+
+    #[test]
+    fn noting_a_licence_never_empties_the_file_and_heads_a_new_one() {
+        let dir = std::env::temp_dir().join(format!("dailix-fetch-terms2-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // No LICENSES.md yet: one made with its heading.
+        set_terms(&dir.join("own.flac"), "CC0", "Me").unwrap();
+        let text = std::fs::read_to_string(dir.join(layout::LICENSES)).unwrap();
+        assert!(text.starts_with("# ") && text.contains("| file | source |") && text.contains("| CC0 | Me |"), "{text}");
+        // A last line without its newline, and a name with «|».
+        std::fs::write(dir.join(layout::LICENSES), text.trim_end()).unwrap();
+        set_terms(&dir.join("a|b.mp4"), "CC BY", "Some One").unwrap();
+        let text = std::fs::read_to_string(dir.join(layout::LICENSES)).unwrap();
+        assert!(text.contains("| CC0 | Me |\n") && licence_lines(&text).len() == 2, "{text}");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
