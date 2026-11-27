@@ -213,7 +213,7 @@ fn note_licences(trip: &Path, dir: &Path, rows: &[String]) -> Res<()> {
     }
     // Each row on its own line, under a heading (the shared stingers'
     // folder heads its own): `with_row`, as `set_terms` writes.
-    let text = std::fs::read_to_string(&file).unwrap_or_default();
+    let text = read_list(&file)?;
     let text = rows.iter().fold(text, |t, row| dailix_sheet::licences::with_row(&t, &heading_of(dir), row));
     write_whole(&file, &text)
 }
@@ -225,13 +225,24 @@ pub fn set_terms(file: &Path, licence: &str, credit: &str) -> Res<()> {
     use dailix_sheet::licences::{line_for, with_row, with_terms};
     let (Some(dir), Some(name)) = (file.parent(), file.file_name().map(|n| n.to_string_lossy().into_owned())) else { return Err(format!("{}: not a file", file.display())) };
     let list = dir.join(layout::LICENSES);
-    let mut text = std::fs::read_to_string(&list).unwrap_or_default();
+    let mut text = read_list(&list)?;
     if line_for(&text, &name).is_none() {
         text = with_row(&text, &heading_of(dir), &licence_row(&name, "noted by hand", None, None, &today()));
     }
     // Never written empty (audit 2026-11-26: a missed line wrote "").
     let new = with_terms(&text, &name, Some(licence), Some(credit)).ok_or_else(|| format!("{}: no line for {name}", list.display()))?;
     write_whole(&list, &new)
+}
+
+/// A LICENSES.md as it is, empty when there's none yet; one that can't be
+/// read (not UTF-8: saved by another editor) is an error, never taken as
+/// empty and written over (audit 2026-11-27).
+fn read_list(list: &Path) -> Res<String> {
+    match std::fs::read_to_string(list) {
+        Ok(t) => Ok(t),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Err(e) => Err(format!("{}: {e} — left as it is", list.display())),
+    }
 }
 
 /// A LICENSES.md written whole, through a temporary file (Omnix's
@@ -613,6 +624,18 @@ mod tests {
         set_terms(&dir.join("a|b.mp4"), "CC BY", "Some One").unwrap();
         let text = std::fs::read_to_string(dir.join(layout::LICENSES)).unwrap();
         assert!(text.contains("| CC0 | Me |\n") && licence_lines(&text).len() == 2, "{text}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_licences_file_that_cant_be_read_is_left_alone() {
+        let dir = std::env::temp_dir().join(format!("dailix-fetch-cp1251-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let old = b"| `a.mp4` | \xef\xf0\xe8\xea\xeb\xe0\xe4 | CC0 | x |\n".to_vec();
+        std::fs::write(dir.join(layout::LICENSES), &old).unwrap();
+        assert!(set_terms(&dir.join("b.mp4"), "CC0", "Me").is_err());
+        assert_eq!(std::fs::read(dir.join(layout::LICENSES)).unwrap(), old, "not written over");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
