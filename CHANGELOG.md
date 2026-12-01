@@ -13,6 +13,13 @@
   them). The trip's page counts what's there and what's left to check.
   `dailix fetch` and `dailix take` by command.
 
+- **Outside material, laid out again**: its kinds at the left, a
+  player for each file, the licence and the credit filled in under it
+  (a line in `LICENSES.md`, never emptying it; a list in another
+  encoding is left alone); a video's link shows its qualities first, the
+  largest picked (`dailix fetch --height`, `--qualities`); stinger packs
+  up to 4K.
+
 ## 0.1.0 — Dailix's first release (2026-11-17)
 
 Dailix is the contact sheet before the edit: footage from the cards
