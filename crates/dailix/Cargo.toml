@@ -1,6 +1,6 @@
 [package]
 name = "dailix"
-version = "0.1.0"
+version = "0.2.0"
 description = "Bringing footage in and choosing it: the contact sheet, then the archive and an Omnix project"
 edition.workspace = true
 license.workspace = true

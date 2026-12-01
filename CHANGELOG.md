@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.0 — outside material, stinger packs (2026-12-01)
 
 - **Stinger packs** (Omnix gap 25d): a fifth kind of outside material,
   fetched or dropped into a folder every trip shares, cut into
